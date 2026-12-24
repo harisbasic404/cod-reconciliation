@@ -1,0 +1,5 @@
+# Završna revizija – testni paket (25.12.2026.)
+
+Ovo je radna testna revizija, ne službena predaja. Kompletan izvorni kod, ažurirani README, dokumentacija i dodatni testovi nalaze se u `COD_Reconciliation_Test_2026-12-25.zip`. ZIP raspakujte u poseban direktorij. `COD_Final_Review.patch` sadrži promjene u odnosu na početni commit `831972b` (provjeren s Git diff / apply check). Na čistoj lokalnoj kopiji se mogu provjeriti komandom `git apply --check COD_Final_Review.patch` i primijeniti s `git apply COD_Final_Review.patch`. Ne primjenjivati preko lokalnih necommitovanih izmjena.
+
+Rezultat provjere: Node testovi 6/6, JavaScript sintaksa i Git diff provjera uspješni. Maven i Chromium nisu izvršeni zbog prepreka u okruženju. MySQL baza i postojeći podaci nisu mijenjani; V1–V3 ostaju nepromijenjene. 47 deklarisanih Java testova nije pokrenuto. CI je pripremljen u izvornom paketu, ne tvrdi se da je prošao. Ova grana sadrži paket i patch, dok izvorne putanje u korijenu ostaju na osnovnom commitu dok se patch ne primijeni.

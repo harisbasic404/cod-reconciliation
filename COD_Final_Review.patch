@@ -1,0 +1,1868 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..8d531ca
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,31 @@
++name: Maven verification
++on:
++  push:
++  pull_request:
++permissions:
++  contents: read
++jobs:
++  verify:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-java@v4
++        with:
++          distribution: temurin
++          java-version: '21'
++          cache: maven
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '22'
++      - name: Verify Java and isolated H2 tests
++        run: bash mvnw -B clean verify
++      - name: Check JavaScript syntax
++        run: node --check src/main/resources/static/js/app.js
++      - name: Test frontend helpers
++        run: node --test tests/frontend-unit.cjs
++      - name: Install browser smoke test dependency
++        run: pip install playwright
++      - name: Install Chromium
++        run: python -m playwright install --with-deps chromium
++      - name: Run browser smoke against mock API
++        run: python tests/browser_smoke.py
+diff --git a/.gitignore b/.gitignore
+index 4b1681d..c6dc2dd 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -50,3 +50,9 @@ application-secret.properties
+ # Logs
+ *.log
+ 
++
++# Windows DPAPI local configuration (never commit)
++.cod-local.clixml
++.cod-local.clixml.tmp
++*.class
++/local-exports/
+diff --git a/.mvn/wrapper/maven-wrapper.properties b/.mvn/wrapper/maven-wrapper.properties
+index 89d00bb..3da1792 100644
+--- a/.mvn/wrapper/maven-wrapper.properties
++++ b/.mvn/wrapper/maven-wrapper.properties
+@@ -1,4 +1,4 @@
+ wrapperVersion=3.3.4
+ distributionType=only-script
+-distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.0/apache-maven-3.10.0-bin.zip
++distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.zip
+ 
+diff --git a/README.md b/README.md
+index 93b6178..1389573 100644
+--- a/README.md
++++ b/README.md
+@@ -8,9 +8,9 @@ Web aplikacija za usklađivanje pouzećem naplaćenih pošiljki sa izvještajima
+ 
+ | Tehnologija | Potvrđena upotreba |
+ | --- | --- |
+-| Java | 21 (`pom.xml`); projekat je testiran i s JDK 27 |
++| Java | 21 (`pom.xml`); ranija lokalna verzija je prema korisničkom izvještaju pokrenuta i s JDK 27 |
+ | Spring Boot | 3.5.6 |
+-| Maven Wrapper | Maven 3.10.0 (`mvnw.cmd`) |
++| Maven Wrapper | Maven 3.9.11 (`mvnw.cmd`) |
+ | Spring Web, Validation i Security | REST API, validacija, HTTP Basic i CSRF |
+ | Spring Data JPA / Hibernate | perzistencija entiteta u MySQL-u |
+ | MySQL Connector/J | produkcijska i lokalna konekcija |
+@@ -37,7 +37,8 @@ src/main/resources/
+   db/migration/                Flyway migracije V1, V2 i V3
+   static/                      HTML, CSS i JavaScript frontend
+ src/test/                      H2 testni profil i integracijski/jedinični testovi
+-run-local.ps1                  provjereno lokalno pokretanje s validacijom konfiguracije
++setup-local.ps1                jednokratna Windows konfiguracija i DPAPI zaštita
++run-local.ps1                  lokalno pokretanje s prethodno sačuvanom konfiguracijom
+ generate-bcrypt.ps1            jednokratno, lokalno generisanje BCrypt hasha
+ .env.example                   primjer naziva lokalnih varijabli bez stvarnih tajni
+ ```
+@@ -71,7 +72,7 @@ Za lokalni razvoj su ove privilegije dovoljne zato što Flyway kreira i mijenja
+ mysql -u cod_app -p -h localhost cod_reconciliation -e "SELECT 1;"
+ ```
+ 
+-Pri startu Flyway izvršava još neprimijenjene verzionirane migracije iz `src/main/resources/db/migration`, zatim Hibernate s `ddl-auto=validate` provjerava mapiranje. Migracije se ne resetuju niti brišu postojeće poslovne podatke. Ako je baza potpuno prazna, `InitialOrderData` doda pet demonstracijskih narudžbi; na nepraznoj bazi ne dodaje ništa.
++Pri startu Flyway izvršava još neprimijenjene verzionirane migracije iz `src/main/resources/db/migration`, zatim Hibernate s `ddl-auto=validate` provjerava mapiranje. Migracije se ne resetuju niti brišu postojeće poslovne podatke. Demonstracijske narudžbe dodaju se samo ako je baza prazna i eksplicitno je uključena opcija `SEED_DEMO_DATA=true`; uobičajeni start ne dodaje demonstracijske podatke.
+ 
+ ## Varijable okruženja
+ 
+@@ -82,7 +83,8 @@ Pri startu Flyway izvršava još neprimijenjene verzionirane migracije iz `src/m
+ | `DB_PASSWORD` | da | lozinka baze; nema podrazumijevanu vrijednost |
+ | `ADMIN_USERNAME` | da | ime jedinog administratorskog korisnika |
+ | `ADMIN_PASSWORD_HASH` | da | isključivo `{bcrypt}` BCrypt hash administratorske lozinke |
+-| `APP_ENV` | ne za ručni Maven start, da za `run-local.ps1` | `application.properties` podrazumijeva `production`; skripta postavlja `local` ako nije zadan |
++| `APP_ENV` | ne | `application.properties` podrazumijeva `production`; lokalna skripta postavlja `local` |
++| `SEED_DEMO_DATA` | ne | `false`; samo za praznu demonstracijsku bazu |
+ | `HSTS_ENABLED` | ne | `false`; postavite `true` samo iza pravilno konfigurisanog HTTPS-a |
+ | `SERVER_PORT` | ne | `8080` |
+ 
+@@ -92,53 +94,26 @@ Lokalni JDBC URL mora eksplicitno koristiti TLS, na primjer:
+ jdbc:mysql://localhost:3306/cod_reconciliation?sslMode=REQUIRED&serverTimezone=UTC
+ ```
+ 
+-`run-local.ps1` odbija URL bez `sslMode=REQUIRED` ili `sslMode=VERIFY_IDENTITY`, kao i URL koji isključuje TLS. `REQUIRED` šifrira vezu, ali sam ne potvrđuje identitet MySQL servera. Za produkciju postavite `APP_ENV=production`, koristite `sslMode=VERIFY_IDENTITY` i konfiguraciju CA/trust store-a koju daje provajder baze.
++`setup-local.ps1` i backend validator odbijaju URL bez `sslMode=REQUIRED` ili `sslMode=VERIFY_IDENTITY`, kao i URL koji isključuje TLS. `REQUIRED` šifrira vezu, ali sam ne potvrđuje identitet MySQL servera. Za produkciju postavite `APP_ENV=production`, koristite `sslMode=VERIFY_IDENTITY` i konfiguraciju CA/trust store-a koju daje provajder baze.
+ 
+-Možete lokalno napraviti `.env` prema `.env.example`; on je ignorisan Gitom i Spring ga učitava kao opcionalni properties fajl. `run-local.ps1` ipak čita varijable trenutnog PowerShell procesa, zato ih prije poziva skripte postavite u istom prozoru.
++### Jednokratno podešavanje na Windowsu
+ 
+-### Sigurno generisanje administratorskog hasha
+-
+-Skripta `generate-bcrypt.ps1` koristi postojeću Spring Security zavisnost, traži lozinku kroz interaktivni konzolni unos i privremene Java fajlove pravi izvan projekta. Pokrenite je samo u interaktivnom PowerShell prozoru:
+-
+-```powershell
+-.\generate-bcrypt.ps1
+-```
+-
+-Skripta ispiše jedan `{bcrypt}...` rezultat. Postavite ga samo u trenutni proces; ne stavljajte ni lozinku ni hash u README, `.env.example` ili Git historiju.
+-
+-```powershell
+-$env:ADMIN_PASSWORD_HASH = "{bcrypt}<lokalno-generisani-hash>"
+-```
+-
+-## Pokretanje aplikacije
+-
+-U novom PowerShell prozoru postavite sve obavezne varijable. Primjer koristi zamjenske vrijednosti, ne stvarne pristupne podatke.
++U običnom PowerShell terminalu (JDK 21+, MySQL 8+, Maven Wrapper):
+ 
+ ```powershell
+-$env:DB_URL = "jdbc:mysql://localhost:3306/cod_reconciliation?sslMode=REQUIRED&serverTimezone=UTC"
+-$env:DB_USERNAME = "cod_app"
+-$env:DB_PASSWORD = "<lokalna-lozinka>"
+-$env:ADMIN_USERNAME = "cod-admin"
+-$env:ADMIN_PASSWORD_HASH = "{bcrypt}<lokalno-generisani-hash>"
+-$env:APP_ENV = "local"
++.\setup-local.ps1
+ .\run-local.ps1
+ ```
+ 
+-Skripta provjerava prisustvo konfiguracije, validira format BCrypt hasha i TLS postavke prije poziva `mvnw.cmd spring-boot:run`. Ako varijable već nisu postavljene, za DB URL, MySQL korisnika, MySQL lozinku i administratorsko ime će tražiti unos; hash se mora postaviti unaprijed.
+-
+-Za ručno pokretanje iz istog, već konfigurisanog prozora:
+-
+-```powershell
+-.\mvnw.cmd spring-boot:run
+-```
++Unesite postojeće MySQL korisničko ime i lozinku, a zatim izaberite zasebnu administratorsku lozinku i ponovite je. Prazan JDBC unos koristi prikazani lokalni URL. Skripta generiše BCrypt hash i čuva tajne u lokalnom `.cod-local.clixml` fajlu zaštićenom Windows DPAPI-em, vezanom za korisnika i računar. Datoteka je ignorisana; ne prenosite je ni objavljujte. Pri narednom pokretanju `.\run-local.ps1` ne treba novi hash. Za promjenu naloga: `.\setup-local.ps1 -Replace`. Ako je port zauzet: `.\run-local.ps1 -Port 8081`. Za eksplicitno dodavanje demonstracijskih podataka u praznu bazu koristite `.\run-local.ps1 -SeedDemoData`. Na stvarnoj bazi nemojte koristiti tu opciju.
+ 
+-Zaustavite aplikaciju s `Ctrl+C`. Za ponovno pokretanje prekinite proces i ponovo izvršite jednu od prethodnih komandi. `SERVER_PORT` možete postaviti prije starta ako je port 8080 zauzet.
++Windows skripte u ovoj radnoj verziji zahtijevaju provjeru na stvarnom Windows računaru prije predaje. Za ručno pokretanje s varijablama iz prethodne sekcije koristite `.\mvnw.cmd spring-boot:run` ili na Linuxu `bash mvnw spring-boot:run`. BCrypt generator može se pozvati posebno s `.\generate-bcrypt.ps1`; hash postavite u jednostrukim navodnicima zbog znaka dolara. Ne koristite stvarnu lozinku ili hash u Git historiji.
+ 
+ ## Pristup i prijava
+ 
+-Frontend je dostupan na `http://localhost:8080/`, a health provjera na `GET http://localhost:8080/api/health`. Samo health endpoint i statični fajlovi su javni. Sve ostale `/api/**` rute traže HTTP Basic prijavu korisnikom iz `ADMIN_USERNAME` i njegovom stvarnom lozinkom, ne hashom.
++Frontend je dostupan na `http://localhost:8080/`, a health provjera na `GET http://localhost:8080/api/health`. Health endpoint i frontend resursi su javni. Sve ostale `/api/**` rute traže HTTP Basic prijavu korisnikom iz `ADMIN_USERNAME` i njegovom stvarnom lozinkom, ne hashom.
+ 
+-Frontend prikazuje prijavni obrazac, dohvaća CSRF token s `GET /api/csrf` nakon prijave i šalje ga za POST i PUT zahtjeve. Basic akreditiv i CSRF token čuvaju se samo u memoriji stranice; odjava ih briše. API klijent izvan frontenda mora poslati Basic autorizaciju i CSRF cookie/zaglavlje za izmjene stanja.
++Frontend prikazuje prijavni obrazac, dohvaća CSRF token s `GET /api/csrf` nakon prijave i šalje ga za POST i PUT zahtjeve. Basic akreditiv i CSRF token čuvaju se samo u memoriji stranice; odjava ih briše. Prijava preko weba ostaje u memoriji do odjave ili osvježavanja stranice; 401 vodi na prijavu. API klijent izvan frontenda mora poslati Basic autorizaciju i CSRF cookie/zaglavlje za izmjene stanja.
+ 
+ Brza provjera nakon uspješnog starta ne mijenja podatke:
+ 
+@@ -158,12 +133,14 @@ Očekivani odgovor je JSON sa statusom `UP`.
+ 
+ ## Format kurirskog Excel izvještaja
+ 
+-Prihvaćen je samo `.xlsx` fajl do 10 MB. Čita se prvi radni list. Neobavezne, nepovezane kolone se ignorišu, a tri obavezne kolone mogu biti bilo kojim redoslijedom.
++Oba uvoza prihvataju stvarne OOXML XLSX radne sveske do 10 MB, s najviše 10.000 podatkovnih redova (prema zadnjem indeksu reda) u prvom listu.
++
++Neobavezne, nepovezane kolone se ignorišu, a tri obavezne kolone mogu biti bilo kojim redoslijedom.
+ 
+ | Podatak | Prihvaćena zaglavlja | Pravila |
+ | --- | --- | --- |
+ | Tracking broj | `Tracking Number`, `Tracking No`, `Tracking ID`, `Broj pošiljke`, `Broj za praćenje` | najviše 64 znaka; slova, cifre i crtice |
+-| Naplaćeni iznos | `Collected Amount`, `COD Amount`, `Collected COD`, `Iznos otkupnine`, `Naplaćeni iznos` | nenegativan `BigDecimal`, najviše dvije decimale |
++| Naplaćeni iznos | `Collected Amount`, `COD Amount`, `Collected COD`, `Iznos otkupnine`, `Naplaćeni iznos` | nenegativan `BigDecimal`, najviše 13 cijelih cifara i dvije decimale |
+ | Datum dostave | `Delivery Date`, `Delivered Date`, `Date Delivered`, `Datum isporuke`, `Datum dostave` | Excel datum ili `yyyy-MM-dd`, `dd.MM.yyyy`, `dd/MM/yyyy`, `MM/dd/yyyy` |
+ 
+ Zaglavlja se porede neovisno o velikim/malim slovima, dodatnim razmacima i dijakriticima. Prazni redovi se preskaču. Nepotpuni ili neispravni redovi ostaju u batch-u kao `ERROR`; duplirani tracking broj unutar istog izvještaja takođe ostaje `ERROR`, a samo prva pojava se obrađuje. Nepoznat tracking broj daje `NOT_FOUND` i ne kreira novu narudžbu. Kod postojećeg naloga poređenje iznosa radi `BigDecimal.compareTo`: jednak iznos daje `RECONCILED`, a različit `AMOUNT_MISMATCH`. Identičan sadržaj istog izvještaja ne može biti ponovo obrađen, jer se čuva SHA-256 hash sadržaja.
+@@ -203,12 +180,23 @@ git diff --check
+ 
+ Testni profil je u `src/test/resources/application-test.properties`. Koristi H2 memorijsku bazu `jdbc:h2:mem:cod_reconciliation_test`, ima `ddl-auto=create-drop`, a Flyway je u testovima isključen. Zato testovi ne koriste `DB_URL`, niti se povezuju na razvojnu MySQL bazu.
+ 
+-Frontend nema paketni JavaScript alat. Ako je Node.js instaliran, provjera sintakse je:
++Frontend nema build proces. Node 22+ pokreće provjeru sintakse i šest testova stvarnih JavaScript helpera:
+ 
+ ```powershell
+ node --check src/main/resources/static/js/app.js
++node --test tests/frontend-unit.cjs
++```
++
++Opcionalni Chromium smoke test (mock API, bez stvarnog servera ili baze):
++
++```powershell
++python -m pip install playwright
++python -m playwright install chromium
++python tests/browser_smoke.py
+ ```
+ 
++Ovaj test provjerava frontend interakcije, ali ne potvrđuje back-end ili valjanost stvarno generisanih Excel/PDF fajlova.
++
+ ## Česti problemi
+ 
+ | Problem | Rješenje |
+@@ -217,13 +205,25 @@ node --check src/main/resources/static/js/app.js
+ | Greška DB konekcije | Provjerite naziv baze, korisnika, lozinku, port i `DB_URL`; lokalni start traži eksplicitni TLS `sslMode`. |
+ | Nedostaje varijabla | U istom PowerShell prozoru postavite sve obavezne `DB_*` i `ADMIN_*` varijable prije starta. |
+ | Neispravan BCrypt hash | Ponovo pokrenite `generate-bcrypt.ps1` interaktivno i postavite cijeli rezultat s prefiksom `{bcrypt}`. |
+-| Port 8080 je zauzet | Postavite `$env:SERVER_PORT` na slobodan port prije starta. |
++| Port 8080 je zauzet | Pokrenite `.\run-local.ps1 -Port 8081` ili postavite `SERVER_PORT` za ručni Maven start. |
+ | Upload ne uspijeva | Fajl mora biti `.xlsx`, do 10 MB, imati prvi list i sva tri obavezna zaglavlja. Provjerite pojedinačne redove i ne šaljite isti sadržaj ponovo. |
+ | Maven build ne uspijeva | Provjerite `java -version`, dostupnost mreže pri prvom preuzimanju zavisnosti i pokrenite `.\mvnw.cmd clean test` iz korijena projekta. |
+ 
+ ## Ograničenja i status
+ 
+-Implementirani su upravljanje narudžbama, dvofazni uvoz narudžbi, XLSX reconciliacija, historija, exporti, HTTP Basic/CSRF zaštita i H2 testovi. PDF faktura je informativna: trenutni model ne sadrži prodavača, adresu, stavke artikala ni poreska pravila, pa nije fiskalni dokument. Ručno mapiranje Excel kolona nije implementirano; koriste se samo podržani nazivi zaglavlja. Preview uvoza narudžbi čuva se u memoriji aplikacije deset minuta, pa nije namijenjen dijeljenju između instanci ili restartovanja servera. Početne demonstracijske narudžbe se dodaju svakoj praznoj bazi bez obzira na `APP_ENV`; prije produkcijskog korištenja treba odlučiti da li je to željeno poslovno ponašanje.
++Implementirani su upravljanje narudžbama, dvofazni uvoz narudžbi, XLSX reconciliacija, historija, exporti, HTTP Basic/CSRF zaštita i H2 testovi. PDF faktura je informativna: trenutni model ne sadrži prodavača, adresu, stavke artikala ni poreska pravila, pa nije fiskalni dokument. Ručno mapiranje Excel kolona nije implementirano; koriste se samo podržani nazivi zaglavlja. Preview uvoza narudžbi čuva se u memoriji aplikacije deset minuta, pa nije namijenjen dijeljenju između instanci ili restartovanja servera. Početne demonstracijske narudžbe se dodaju samo uz eksplicitno `SEED_DEMO_DATA=true` i kada je baza prazna. Testni profil ih uključuje zasebno.
+ 
+ Projekt je spreman za narednu fazu pregleda nakon što se lokalno popune varijable okruženja i izvrše testovi iz ovog dokumenta. Ovaj README ne traži brisanje ili resetovanje postojeće baze i migracija.
+ 
++
++## CI i verifikacija
++
++Workflow `.github/workflows/ci.yml` pokreće Maven provjeru, JavaScript sintaksu, Node testove i Chromium smoke test s mock API-jem na push/pull request događaje. Status provjerite u GitHub Actions; postojanje workflowa nije dokaz uspješnog izvršenja.
++
++## Završna revizija (25.12.2026.)
++
++- Sučelje prikazuje do 50 redova po stranici, bez izmjene API-ja koji još uvijek šalje punu listu. Pretraga i filteri zadržavaju sve rezultate.
++- Grupna provjera narudžbi u reconciliation servisu radi u skupovima do 500 jedinstvenih tracking brojeva. Broj SQL upita i vrijeme izvršenja nisu mjereni na MySQL-u.
++- Novčani iznosi demonstracijskog sistema označeni su BAM (KM) u prikazu i izvozu. Nema konverzije valuta; svi ulazi moraju biti u istoj valuti. Ne koristiti s ranijim podacima u drugoj valuti bez usklađivanja.
++- Validacija ručnog i masovnog unosa usklađena je s granicama DECIMAL(15,2), tracking i imena kupca. Neispravne vrijednosti koje ne stanu u bazu ne ruše cijeli kurirski izvještaj.
++- Dokaz izvršenih provjera i otvorene stavke: [ZAVRSNA_PROVJERA.md](docs/ZAVRSNA_PROVJERA.md).
+diff --git a/docs/PLAN_RADA.md b/docs/PLAN_RADA.md
+new file mode 100644
+index 0000000..35a54d6
+--- /dev/null
++++ b/docs/PLAN_RADA.md
+@@ -0,0 +1,23 @@
++# Završne aktivnosti i stvarni doprinosi tima
++
++**Predloženi plan – nije evidencija već obavljenih doprinosa.**
++
++| Član | Odgovornost | Konkretan dokaz |
++|---|---|---|
++| Hamza Čamdžić | Parser kurirskih XLSX izvještaja, greške, granice, duplikati, kontrola iznosa | Regresijski testovi, odvojena grana i pregled PR-a |
++| Kenan Bektaš | Upravljanje narudžbama, masovni uvoz, historija, UX i izvoz | Ručni demonstracijski scenariji, relevantne ispravke i PR |
++| Haris Basić | Sigurnost, konfiguracija, CI, Flyway, integracija i dokumentacija | Provjera pokretanja na Windowsu, CI, dokumentacija i PR |
++
++Svako koristi svoj GitHub nalog. Rad se dijeli u provjerljive zadatke (analiza, implementacija, test, ispravka i dokumentacija); ne izrađuju se prazni ili naknadno datirani commitovi. Fakultetska uputa traži repozitorij organizacije University-of-Zenica, tim EP2627-TimN, najmanje 7 smislenih commitova po studentu i najmanje jedan sedmično. Rok je 6.1.2027. u 23:59 prema dostavljenoj uputi. Provjeriti s nastavnikom status ranijih doprinosa i raspored odbrana. Lični repozitorij je samo radna/testna kopija.
++
++## Završni checklist
++
++- [ ] Sva tri člana prihvatila su poziv u fakultetsku organizaciju i tim.
++- [ ] Novi kod je pregledan na izdvojenoj testnoj grani; Maven provjera i testovi su uspješni.
++- [ ] Jednokratni Windows setup radi, zatvaranje i ponovno otvaranje PowerShella ne zahtijeva novi hash.
++- [ ] Login, logout, svi meniji, kreiranje/izmjena narudžbe i bulk import rade u browseru.
++- [ ] Sintetički kurirski izvještaj pokriva sva četiri ishoda; ponovljen identični dokument se odbija.
++- [ ] Excel i PDF se otvaraju i sadrže historijske iznose.
++- [ ] V1–V3 i jedinstveni indeks su potvrđeni read-only u zasebnoj demonstracijskoj bazi.
++- [ ] Dokumentacija iz Word predloška, PowerPoint i ZIP izvornog koda su pripremljeni.
++- [ ] Predstavnik grupe predaje materijale u propisani Drive folder, uz link na fakultetski repozitorij i upute za pokretanje.
+diff --git a/docs/ZAVRSNA_PROVJERA.md b/docs/ZAVRSNA_PROVJERA.md
+new file mode 100644
+index 0000000..b8ae216
+--- /dev/null
++++ b/docs/ZAVRSNA_PROVJERA.md
+@@ -0,0 +1,27 @@
++# Završna revizija – 25.12.2026.
++
++Osnova: GitHub `harisbasic404/cod-reconciliation`, master, commit 831972b. Pripremljena radna kopija sa izmjenama od 23. i 25.12.2026. Nije korištena postojeća MySQL baza, nisu resetovani podaci, V1–V3 su nepromijenjene.
++
++## Izmjene
++- Login koristi zaštićeni CSRF endpoint; AJAX 401 ne pokreće nativni Basic dialog. Odbijena autorizacija vraća prijavni ekran. Popravljeni povratak na listu nakon kreiranja/izmjene i importa, dupli filter zahtjevi, slučajni ponovni upload, skriven logout i izgled malih ekrana.
++- Tabele prikazuju 50 redova po stranici; Node test je prošao sa 10.000 redova. API još uvijek šalje punu listu; nije riječ o server-side paginaciji.
++- Reconciliation dohvaća postojeće narudžbe grupno po najviše 500 normalizovanih tracking brojeva umjesto upita za svaki validni red. Nije mjereno stvarno SQL vrijeme.
++- Iznosi su označeni BAM (KM) u demonstracijskom sistemu, bez konverzije.
++- Dodane validacije dužine i preciznosti te zaštita od perzistiranja vrijednosti koje prelaze granice baze. Dodana dva Java regresijska testa. Format i limit XLSX, BCrypt, CSRF, TLS i V1–V3 ostaju zaštićeni.
++- Windows setup čuva lokalnu konfiguraciju DPAPI-em; demo seed nije podrazumijevan.
++
++## Izvršene provjere
++| Provjera | Rezultat |
++|---|---|
++| JavaScript sintaksa, `node --check` | prošla |
++| `node --test tests/frontend-unit.cjs` | 6/6 prošlo: navigacija na istom URL-u, 10.000 redova u stranicama po 50, CSRF retry, HTTP 409, HTTP 401, BAM format |
++| Python sintaksa Chromium smoke testa | prošla |
++| `bash mvnw -B clean verify` | blokiran preuzimanjem Maven 3.9.11; 47 deklarisanih Java testova nije izvršeno |
++| Chromium smoke s mock API-jem | blokiran nedostajućim Chromium binarnim fajlom i mrežnom zabranom preuzimanja; test pripremljen, nije prošao/izvršen |
++| Stvarni MySQL, Windows DPAPI, stvarni browser login, XLSX/PDF runtime | nisu izvršeni |
++| GitHub integracija: kreiranje testne grane | HTTP 403, nema dozvolu za upis |
++
++Prethodni izvještaji korisnika o uspješnim testovima odnose se na ranije verzije. Ne koristiti broj deklarisanih testova kao rezultat izvršavanja. CI je pripremljen, rezultat nije potvrđen.
++
++## Prihvatanje prije predaje
++Na zasebnoj testnoj bazi: pokrenuti `setup-local.ps1` i `run-local.ps1`, potvrditi login/odjavu, narudžbe, import preview/confirm, četiri ishoda kurirskog izvještaja, ponovljeni upload 409, filtere i sadržaj Excel/PDF izvoza. Provjeriti V1–V3 read-only u MySQL Workbench-u, pokrenuti Maven clean verify i opcionalni Chromium smoke. Tek nakon uspjeha objaviti provjerenu granu uz ispravan Git status. Službeni fakultetski repo odvojen je od ličnog testnog repozitorija.
+diff --git a/generate-bcrypt.ps1 b/generate-bcrypt.ps1
+index 5b40dcf..9b5effb 100644
+--- a/generate-bcrypt.ps1
++++ b/generate-bcrypt.ps1
+@@ -1,75 +1,66 @@
+ [CmdletBinding()]
+-param()
++param([System.Security.SecureString]$Password)
+ 
+-$ErrorActionPreference = "Stop"
+-
+-$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("cod-bcrypt-" + [System.IO.Path]::GetRandomFileName())
+-$sourceFile = Join-Path $tempRoot "BcryptHashGenerator.java"
+-$classpathFile = Join-Path $tempRoot "classpath.txt"
+-$maven = Join-Path $PSScriptRoot "mvnw.cmd"
+-
+-$javaSource = @'
+-import java.io.Console;
+-import java.util.Arrays;
++$ErrorActionPreference = 'Stop'
++Add-Type -AssemblyName System.Security
++$ownsPassword = $null -eq $Password
++if ($ownsPassword) {
++    $Password = Read-Host 'Nova administratorska lozinka' -AsSecureString
++}
++if ($Password.Length -eq 0) { throw 'Lozinka ne smije biti prazna.' }
++$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('cod-bcrypt-' + [Guid]::NewGuid())
++$pointer = [IntPtr]::Zero
++$process = $null
++Push-Location $PSScriptRoot
++try {
++    New-Item -ItemType Directory -Path $tempRoot | Out-Null
++    $source = Join-Path $tempRoot 'BcryptHashGenerator.java'
++    $classpathFile = Join-Path $tempRoot 'classpath.txt'
++    $javaSource = @'
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
+ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+-
+ public final class BcryptHashGenerator {
+-    private BcryptHashGenerator() {
+-    }
+-
+-    public static void main(String[] args) {
+-        Console console = System.console();
+-        if (console == null) {
+-            throw new IllegalStateException("Run this script from an interactive PowerShell console.");
+-        }
+-
+-        char[] password = console.readPassword("Administrator password (input hidden): ");
+-        if (password == null || password.length == 0) {
+-            throw new IllegalArgumentException("Password must not be empty.");
+-        }
+-
+-        try {
+-            String hash = new BCryptPasswordEncoder().encode(new String(password));
+-            System.out.println("{bcrypt}" + hash);
+-        } finally {
+-            Arrays.fill(password, '\0');
+-        }
++    public static void main(String[] args) throws Exception {
++        String password = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
++        if (password == null || password.isEmpty() || password.getBytes(StandardCharsets.UTF_8).length > 72)
++            throw new IllegalArgumentException("Password must contain 1 to 72 UTF-8 bytes.");
++        System.out.println("{bcrypt}" + new BCryptPasswordEncoder().encode(password));
+     }
+ }
+ '@
+-
+-try {
+-    if (-not (Test-Path -LiteralPath $maven)) {
+-        throw "Maven wrapper not found at $maven."
+-    }
+-
+-    New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+-    $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
+-    [System.IO.File]::WriteAllText($sourceFile, $javaSource, $utf8WithoutBom)
+-
+-    & $maven -q -DincludeScope=compile dependency:build-classpath "-Dmdep.outputFile=$classpathFile" *> $null
+-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $classpathFile)) {
+-        throw "Could not resolve the existing Maven dependencies."
+-    }
+-
+-    $classpath = (Get-Content -LiteralPath $classpathFile -Raw).Trim()
+-    & javac -encoding UTF-8 -cp $classpath -d $tempRoot $sourceFile
+-    if ($LASTEXITCODE -ne 0) {
+-        throw "Could not compile the temporary BCrypt generator."
+-    }
+-
+-    & java -cp "$tempRoot;$classpath" BcryptHashGenerator
+-    if ($LASTEXITCODE -ne 0) {
+-        throw "BCrypt generation failed."
+-    }
+-}
+-catch {
+-    Write-Error $_.Exception.Message
+-    exit 1
++    [IO.File]::WriteAllText($source, $javaSource, (New-Object Text.UTF8Encoding($false)))
++    & (Join-Path $PSScriptRoot 'mvnw.cmd') -q -DincludeScope=compile dependency:build-classpath "-Dmdep.outputFile=$classpathFile" | Out-Null
++    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $classpathFile)) { throw 'Maven nije pripremio classpath.' }
++    $cp = (Get-Content -LiteralPath $classpathFile -Raw).Trim()
++    & javac -encoding UTF-8 -cp $cp -d $tempRoot $source
++    if ($LASTEXITCODE -ne 0) { throw 'Kompilacija BCrypt generatora nije uspjela.' }
++    $psi = New-Object System.Diagnostics.ProcessStartInfo
++    $psi.FileName = (Get-Command java -ErrorAction Stop).Source
++    $psi.Arguments = '-cp "' + $tempRoot + ';' + $cp + '" BcryptHashGenerator'
++    $psi.UseShellExecute = $false
++    $psi.RedirectStandardInput = $true
++    $psi.RedirectStandardOutput = $true
++    $psi.RedirectStandardError = $true
++    $psi.CreateNoWindow = $true
++    $process = [Diagnostics.Process]::Start($psi)
++    $stdout = $process.StandardOutput.ReadToEndAsync()
++    $stderr = $process.StandardError.ReadToEndAsync()
++    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
++    $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
++    if ($plain.Contains("`n") -or $plain.Contains("`r")) { throw 'Lozinka ne smije sadrzavati novi red.' }
++    $bytes = [Text.Encoding]::UTF8.GetBytes($plain + "`n")
++    try { $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) } finally { [Array]::Clear($bytes, 0, $bytes.Length); $plain = $null; $process.StandardInput.Close() }
++    $process.WaitForExit()
++    $hash = $stdout.GetAwaiter().GetResult().Trim()
++    $null = $stderr.GetAwaiter().GetResult()
++    if ($process.ExitCode -ne 0 -or $hash -notmatch '^\{bcrypt\}\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$') { throw 'BCrypt generisanje nije uspjelo. Provjerite duzinu lozinke i instalaciju JDK-a.' }
++    Write-Output $hash
++} finally {
++    if ($pointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
++    if ($process) { if (!$process.HasExited) { $process.Kill() }; $process.Dispose() }
++    if ($ownsPassword) { $Password.Dispose() }
++    Pop-Location
++    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+ }
+-finally {
+-    if (Test-Path -LiteralPath $tempRoot) {
+-        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+-    }
+-}
+-
+diff --git a/run-local.ps1 b/run-local.ps1
+index c9d67d3..7a99529 100644
+--- a/run-local.ps1
++++ b/run-local.ps1
+@@ -1,98 +1,31 @@
+ [CmdletBinding()]
+-param()
+-
+-$ErrorActionPreference = "Stop"
+-
+-function Get-ExistingOrPrompt {
+-    param(
+-        [Parameter(Mandatory = $true)][string]$Name,
+-        [Parameter(Mandatory = $true)][string]$Prompt
+-    )
+-
+-    $current = [Environment]::GetEnvironmentVariable($Name, "Process")
+-    if (-not [string]::IsNullOrWhiteSpace($current)) {
+-        return $current
+-    }
+-
+-    $value = Read-Host $Prompt
+-    if ([string]::IsNullOrWhiteSpace($value)) {
+-        throw "$Name is required."
+-    }
+-    return $value
+-}
+-
+-function Get-SecretAsPlainText {
+-    param([Parameter(Mandatory = $true)][string]$Prompt)
+-
+-    $secureValue = Read-Host -Prompt $Prompt -AsSecureString
+-    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureValue)
+-    try {
+-        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+-    }
+-    finally {
+-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+-    }
+-}
+-
+-function Set-ProcessEnvironmentIfMissing {
+-    param(
+-        [Parameter(Mandatory = $true)][string]$Name,
+-        [Parameter(Mandatory = $true)][string]$Value
+-    )
+-
+-    $existing = [Environment]::GetEnvironmentVariable($Name, "Process")
+-    if ([string]::IsNullOrWhiteSpace($existing)) {
+-        [Environment]::SetEnvironmentVariable($Name, $Value, "Process")
+-    }
++param([int]$Port = 8080, [switch]$SeedDemoData)
++$ErrorActionPreference = 'Stop'
++$path = Join-Path $PSScriptRoot '.cod-local.clixml'
++if (!(Test-Path -LiteralPath $path)) { throw 'Prvo izvrsite .\setup-local.ps1. Postojeci .env nije mijenjan.' }
++if ($Port -lt 1 -or $Port -gt 65535) { throw 'Neispravan port.' }
++$config = Import-Clixml -LiteralPath $path
++$hash = $config.AdminCredential.GetNetworkCredential().Password
++if ($hash -notmatch '^\{bcrypt\}\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$') { throw 'Administrator hash nije validan; ponovite setup sa -Replace.' }
++$vars = @{
++    DB_URL = $config.DB_URL; DB_USERNAME = $config.DbCredential.UserName;
++    DB_PASSWORD = $config.DbCredential.GetNetworkCredential().Password;
++    ADMIN_USERNAME = $config.AdminCredential.UserName; ADMIN_PASSWORD_HASH = $hash;
++    APP_ENV = 'local'; HSTS_ENABLED = 'false'; SERVER_PORT = [string]$Port;
++    SEED_DEMO_DATA = ([bool]$SeedDemoData).ToString().ToLowerInvariant()
+ }
+-
++$old = @{}
++Push-Location $PSScriptRoot
+ try {
+-    $dbUrl = Get-ExistingOrPrompt -Name "DB_URL" `
+-        -Prompt "DB_URL [jdbc:mysql://localhost:3306/cod_reconciliation?sslMode=REQUIRED&serverTimezone=UTC]"
+-    $dbUsername = Get-ExistingOrPrompt -Name "DB_USERNAME" -Prompt "MySQL username"
+-    $dbPassword = [Environment]::GetEnvironmentVariable("DB_PASSWORD", "Process")
+-    if ([string]::IsNullOrWhiteSpace($dbPassword)) {
+-        $dbPassword = Get-SecretAsPlainText -Prompt "MySQL password"
+-    }
+-
+-    $adminUsername = Get-ExistingOrPrompt -Name "ADMIN_USERNAME" `
+-        -Prompt "Administrator username"
+-    $adminHash = [Environment]::GetEnvironmentVariable("ADMIN_PASSWORD_HASH", "Process")
+-    $appEnvironment = [Environment]::GetEnvironmentVariable("APP_ENV", "Process")
+-
+-    if ([string]::IsNullOrWhiteSpace($adminHash)) {
+-        throw "ADMIN_PASSWORD_HASH is required. Generate a BCrypt hash locally and set it in this PowerShell process; the script never generates or stores administrator credentials."
+-    }
+-    if (-not [string]::IsNullOrWhiteSpace($appEnvironment) -and $appEnvironment -ne "local") {
+-        throw "APP_ENV is set to '$appEnvironment'. Use APP_ENV=local for this local startup script."
+-    }
+-
+-    if ($dbUrl -notmatch "^jdbc:mysql://") {
+-        throw "DB_URL must be a MySQL JDBC URL."
+-    }
+-    if ($dbUrl -match "(?i)(useSSL\s*=\s*false|sslMode\s*=\s*DISABLED)") {
+-        throw "DB_URL disables TLS. Use sslMode=REQUIRED for local development."
+-    }
+-    if ($dbUrl -notmatch "(?i)(^|[?&])sslMode\s*=\s*(REQUIRED|VERIFY_IDENTITY)(&|$)") {
+-        throw "DB_URL must explicitly set sslMode=REQUIRED or sslMode=VERIFY_IDENTITY."
+-    }
+-    if ($adminHash -notmatch '^\{bcrypt\}\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$') {
+-        throw "ADMIN_PASSWORD_HASH must be a valid {bcrypt} BCrypt hash."
+-    }
+-
+-    Set-ProcessEnvironmentIfMissing -Name "DB_URL" -Value $dbUrl
+-    Set-ProcessEnvironmentIfMissing -Name "DB_USERNAME" -Value $dbUsername
+-    Set-ProcessEnvironmentIfMissing -Name "DB_PASSWORD" -Value $dbPassword
+-    Set-ProcessEnvironmentIfMissing -Name "ADMIN_USERNAME" -Value $adminUsername
+-    Set-ProcessEnvironmentIfMissing -Name "APP_ENV" -Value "local"
+-    Set-ProcessEnvironmentIfMissing -Name "HSTS_ENABLED" -Value "false"
+-
+-    Write-Host "Configuration validated. Starting the existing application."
+-    & "$PSScriptRoot\mvnw.cmd" spring-boot:run
+-    exit $LASTEXITCODE
+-}
+-catch {
+-    Write-Error $_.Exception.Message
+-    exit 1
++    foreach ($name in $vars.Keys) {
++        $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
++        [Environment]::SetEnvironmentVariable($name, $vars[$name], 'Process')
++    }
++    Write-Host "Pokretanje aplikacije na http://localhost:$Port/ (Ctrl+C za zaustavljanje)."
++    & (Join-Path $PSScriptRoot 'mvnw.cmd') spring-boot:run
++    if ($LASTEXITCODE -ne 0) { throw "Maven start nije uspio (exit $LASTEXITCODE)." }
++} finally {
++    foreach ($name in $old.Keys) { [Environment]::SetEnvironmentVariable($name, $old[$name], 'Process') }
++    $config = $null; $hash = $null; $vars = $null
++    Pop-Location
+ }
+-
+diff --git a/setup-local.ps1 b/setup-local.ps1
+new file mode 100644
+index 0000000..92816f0
+--- /dev/null
++++ b/setup-local.ps1
+@@ -0,0 +1,41 @@
++[CmdletBinding()]
++param([switch]$Replace)
++$ErrorActionPreference = 'Stop'
++if ($env:OS -ne 'Windows_NT') { throw 'Ova skripta koristi Windows DPAPI. Na drugim sistemima koristite environment varijable iz README-a.' }
++$path = Join-Path $PSScriptRoot '.cod-local.clixml'
++if (Test-Path -LiteralPath $path) {
++    if (!$Replace) { Write-Host 'Konfiguracija postoji. Koristite .\run-local.ps1 ili .\setup-local.ps1 -Replace za promjenu.'; return }
++}
++$defaultUrl = 'jdbc:mysql://localhost:3306/cod_reconciliation?sslMode=REQUIRED&serverTimezone=UTC'
++$url = Read-Host "MySQL JDBC URL [$defaultUrl]"
++if ([string]::IsNullOrWhiteSpace($url)) { $url = $defaultUrl }
++if ($url -notmatch '^jdbc:mysql://[^/?@]+/[^?]+\?' -or $url -notmatch '(?i)[?&]sslMode=(REQUIRED|VERIFY_IDENTITY)(&|$)' -or $url -match '(?i)[?&](user|password|allowPublicKeyRetrieval|useSSL)=') { throw 'Koristite MySQL URL sa eksplicitnim TLS modom, bez ugradjenih kredencijala.' }
++$user = Read-Host 'MySQL korisnik [cod_app]'
++if ([string]::IsNullOrWhiteSpace($user)) { $user = 'cod_app' }
++$dbPassword = Read-Host 'MySQL lozinka' -AsSecureString
++$admin = Read-Host 'Administrator [cod-admin]'
++if ([string]::IsNullOrWhiteSpace($admin)) { $admin = 'cod-admin' }
++if ($admin.Contains(':')) { throw 'Administrator ime ne smije sadrzavati dvotacku.' }
++$pass1 = Read-Host 'Nova administratorska lozinka' -AsSecureString
++$pass2 = Read-Host 'Ponovite administratorsku lozinku' -AsSecureString
++function Unprotect([Security.SecureString]$s) {
++    $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
++    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($p) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p) }
++}
++try {
++    if ($dbPassword.Length -eq 0 -or $pass1.Length -eq 0 -or (Unprotect $pass1) -cne (Unprotect $pass2)) { throw 'Lozinka baze je obavezna, a administratorske lozinke moraju biti iste i neprazne.' }
++    $generated = @(& (Join-Path $PSScriptRoot 'generate-bcrypt.ps1') -Password $pass1)
++    if ($generated.Length -ne 1 -or $generated[0] -notmatch '^\{bcrypt\}\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$') { throw 'Generator nije vratio validan hash.' }
++    $hashSecure = ConvertTo-SecureString -String $generated[0] -AsPlainText -Force
++    # Windows DPAPI protects both secure strings for this Windows user on this computer.
++    $config = [pscustomobject]@{ DB_URL = $url; DbCredential = [pscredential]::new($user, $dbPassword); AdminCredential = [pscredential]::new($admin, $hashSecure) }
++    $temp = "$path.tmp"
++    try {
++        $config | Export-Clixml -LiteralPath $temp
++        if (Test-Path -LiteralPath $path) { [IO.File]::Replace($temp, $path, $null) } else { [IO.File]::Move($temp, $path) }
++    } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
++    $hashSecure.Dispose()
++    Write-Host 'Konfiguracija sacuvana lokalno. Pokrenite .\run-local.ps1.'
++} finally {
++    $dbPassword.Dispose(); $pass1.Dispose(); $pass2.Dispose(); $generated = $null
++}
+diff --git a/src/main/java/com/example/codreconciliation/config/InitialOrderData.java b/src/main/java/com/example/codreconciliation/config/InitialOrderData.java
+index b5e41d8..1f7aed1 100644
+--- a/src/main/java/com/example/codreconciliation/config/InitialOrderData.java
++++ b/src/main/java/com/example/codreconciliation/config/InitialOrderData.java
+@@ -7,10 +7,12 @@ import com.example.codreconciliation.entity.Order;
+ import com.example.codreconciliation.enums.OrderStatus;
+ import com.example.codreconciliation.repository.OrderRepository;
+ import org.springframework.boot.CommandLineRunner;
++import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+ import org.springframework.stereotype.Component;
+ import org.springframework.transaction.annotation.Transactional;
+ 
+ @Component
++@ConditionalOnProperty(name = "app.seed-demo-data", havingValue = "true")
+ public class InitialOrderData implements CommandLineRunner {
+ 
+     private final OrderRepository orderRepository;
+diff --git a/src/main/java/com/example/codreconciliation/config/SecurityConfig.java b/src/main/java/com/example/codreconciliation/config/SecurityConfig.java
+index f67abf9..e643d3b 100644
+--- a/src/main/java/com/example/codreconciliation/config/SecurityConfig.java
++++ b/src/main/java/com/example/codreconciliation/config/SecurityConfig.java
+@@ -3,7 +3,8 @@ package com.example.codreconciliation.config;
+ import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Configuration;
+-import org.springframework.security.config.Customizer;
++import org.springframework.security.web.authentication.www.BasicAuthenticationEntryPoint;
++import jakarta.servlet.http.HttpServletResponse;
+ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+ import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+ import org.springframework.security.config.http.SessionCreationPolicy;
+@@ -80,6 +81,18 @@ public class SecurityConfig {
+     SecurityFilterChain securityFilterChain(HttpSecurity http,
+                                             CookieCsrfTokenRepository csrfRepository) throws Exception {
+         var csrfRequestHandler = new CsrfTokenRequestAttributeHandler();
++        var defaultEntryPoint = new BasicAuthenticationEntryPoint();
++        defaultEntryPoint.setRealmName("COD Reconciliation");
++        defaultEntryPoint.afterPropertiesSet();
++        var browserAwareEntryPoint = (org.springframework.security.web.AuthenticationEntryPoint) (request, response, exception) -> {
++            if ("XMLHttpRequest".equals(request.getHeader("X-Requested-With"))) {
++                response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
++                response.setContentType("application/json;charset=UTF-8");
++                response.getWriter().write("{\"status\":401,\"message\":\"Invalid or missing administrator credentials.\"}");
++            } else {
++                defaultEntryPoint.commence(request, response, exception);
++            }
++        };
+         http
+                 .csrf(csrf -> csrf
+                         .csrfTokenRepository(csrfRepository)
+@@ -89,7 +102,8 @@ public class SecurityConfig {
+                         .requestMatchers("/api/health", "/", "/index.html", "/css/**", "/js/**", "/favicon.ico").permitAll()
+                         .requestMatchers("/api/**").hasRole("ADMIN")
+                         .anyRequest().permitAll())
+-                .httpBasic(Customizer.withDefaults());
++                .httpBasic(basic -> basic.authenticationEntryPoint(browserAwareEntryPoint))
++                .exceptionHandling(errors -> errors.authenticationEntryPoint(browserAwareEntryPoint));
+         if (hstsEnabled) {
+             http.headers(headers -> headers.httpStrictTransportSecurity(hsts -> hsts
+                     .includeSubDomains(true).maxAgeInSeconds(31536000)));
+diff --git a/src/main/java/com/example/codreconciliation/dto/OrderRequest.java b/src/main/java/com/example/codreconciliation/dto/OrderRequest.java
+index beb5746..6115887 100644
+--- a/src/main/java/com/example/codreconciliation/dto/OrderRequest.java
++++ b/src/main/java/com/example/codreconciliation/dto/OrderRequest.java
+@@ -3,16 +3,23 @@ package com.example.codreconciliation.dto;
+ import java.math.BigDecimal;
+ 
+ import jakarta.validation.constraints.DecimalMin;
++import jakarta.validation.constraints.Digits;
++import jakarta.validation.constraints.Pattern;
++import jakarta.validation.constraints.Size;
+ import jakarta.validation.constraints.NotBlank;
+ import jakarta.validation.constraints.NotNull;
+ 
+ public record OrderRequest(
+         @NotBlank(message = "Tracking number is required.")
++        @Size(max = 64, message = "Tracking number must not exceed 64 characters.")
++        @Pattern(regexp = "\\s*[A-Za-z0-9][A-Za-z0-9-]*\\s*", message = "Tracking number contains unsupported characters.")
+         String trackingNumber,
+         @NotBlank(message = "Customer name is required.")
++        @Size(max = 160, message = "Customer name must not exceed 160 characters.")
+         String customerName,
+         @NotNull(message = "Expected amount is required.")
+         @DecimalMin(value = "0.01", message = "Expected amount must be greater than zero.")
++        @Digits(integer = 13, fraction = 2, message = "Expected amount must have at most 13 integer and 2 decimal digits.")
+         BigDecimal expectedAmount) {
+ }
+ 
+diff --git a/src/main/java/com/example/codreconciliation/repository/OrderRepository.java b/src/main/java/com/example/codreconciliation/repository/OrderRepository.java
+index b357744..e58d241 100644
+--- a/src/main/java/com/example/codreconciliation/repository/OrderRepository.java
++++ b/src/main/java/com/example/codreconciliation/repository/OrderRepository.java
+@@ -26,6 +26,9 @@ public interface OrderRepository extends JpaRepository<Order, Long> {
+     List<Order> search(@Param("search") String search, @Param("status") OrderStatus status);
+     long countByStatus(OrderStatus status);
+ 
++    @Query("select o from Order o where upper(o.trackingNumber) in :trackingNumbers")
++    List<Order> findAllByNormalizedTrackingNumbers(@Param("trackingNumbers") List<String> trackingNumbers);
++
+     @Query("select coalesce(sum(o.expectedAmount), 0) from Order o where o.status = :status")
+     java.math.BigDecimal sumExpectedAmountByStatus(@Param("status") OrderStatus status);
+ }
+diff --git a/src/main/java/com/example/codreconciliation/repository/ReconciliationItemRepository.java b/src/main/java/com/example/codreconciliation/repository/ReconciliationItemRepository.java
+index b956924..ff7f26e 100644
+--- a/src/main/java/com/example/codreconciliation/repository/ReconciliationItemRepository.java
++++ b/src/main/java/com/example/codreconciliation/repository/ReconciliationItemRepository.java
+@@ -8,7 +8,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
+ 
+ public interface ReconciliationItemRepository extends JpaRepository<ReconciliationItem, Long> {
+     List<ReconciliationItem> findByBatchIdOrderByRowNumAsc(Long batchId);
+-    List<ReconciliationItem> findByTrackingNumberOrderByBatchUploadedAtDesc(String trackingNumber);
++    List<ReconciliationItem> findByTrackingNumberIgnoreCaseOrderByBatchUploadedAtDesc(String trackingNumber);
+     long countByOutcome(ReconciliationOutcome outcome);
+ }
+ 
+diff --git a/src/main/java/com/example/codreconciliation/service/ExcelParserService.java b/src/main/java/com/example/codreconciliation/service/ExcelParserService.java
+index 956a243..e5a4cc7 100644
+--- a/src/main/java/com/example/codreconciliation/service/ExcelParserService.java
++++ b/src/main/java/com/example/codreconciliation/service/ExcelParserService.java
+@@ -27,6 +27,7 @@ import org.apache.poi.ss.usermodel.Row;
+ import org.apache.poi.ss.usermodel.Sheet;
+ import org.apache.poi.ss.usermodel.Workbook;
+ import org.apache.poi.ss.usermodel.WorkbookFactory;
++import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+ import org.apache.poi.xssf.usermodel.XSSFCell;
+ import org.springframework.stereotype.Service;
+ import org.springframework.web.multipart.MultipartFile;
+@@ -57,6 +58,9 @@ public class ExcelParserService {
+         }
+         try (InputStream input = file.getInputStream();
+              Workbook workbook = WorkbookFactory.create(input)) {
++            if (!(workbook instanceof XSSFWorkbook)) {
++                throw new ExcelParsingException("Only genuine .xlsx workbooks are supported.");
++            }
+             return parseWorkbook(workbook);
+         } catch (ExcelParsingException ex) {
+             throw ex;
+@@ -70,6 +74,9 @@ public class ExcelParserService {
+             throw new ExcelParsingException("The workbook has no worksheets.");
+         }
+         Sheet sheet = workbook.getSheetAt(0);
++        if (sheet.getLastRowNum() > 10000) {
++            throw new ExcelParsingException("The first worksheet exceeds the 10,000 data row limit.");
++        }
+         Row header = sheet.getRow(0);
+         if (header == null) {
+             throw new ExcelParsingException("The first worksheet has no header row.");
+@@ -162,6 +169,8 @@ public class ExcelParserService {
+             date = readDate(row.getCell(columns.get("date")), evaluator, formatter);
+             if (date == null) {
+                 errors.add("Delivery date is required.");
++            } else if (date.getYear() < 1000 || date.getYear() > 9999) {
++                errors.add("Delivery date is outside the supported database range.");
+             }
+         } catch (RuntimeException ex) {
+             errors.add("Invalid delivery date.");
+@@ -259,6 +268,9 @@ public class ExcelParserService {
+         if (amount.scale() > 2) {
+             throw new IllegalArgumentException("Collected amount must have at most two decimal places.");
+         }
++        if (amount.abs().compareTo(new BigDecimal("9999999999999.99")) > 0) {
++            throw new IllegalArgumentException("Collected amount exceeds the supported amount range.");
++        }
+         return amount.setScale(2);
+     }
+ 
+diff --git a/src/main/java/com/example/codreconciliation/service/OrderImportService.java b/src/main/java/com/example/codreconciliation/service/OrderImportService.java
+index 404d892..9e5e09d 100644
+--- a/src/main/java/com/example/codreconciliation/service/OrderImportService.java
++++ b/src/main/java/com/example/codreconciliation/service/OrderImportService.java
+@@ -32,7 +32,7 @@ import org.apache.poi.ss.usermodel.Row;
+ import org.apache.poi.ss.usermodel.Sheet;
+ import org.apache.poi.ss.usermodel.Workbook;
+ import org.apache.poi.ss.usermodel.WorkbookFactory;
+-import org.apache.poi.EncryptedDocumentException;
++import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ import org.springframework.web.multipart.MultipartFile;
+@@ -87,10 +87,16 @@ public class OrderImportService {
+     private ParsedImport parse(MultipartFile file) {
+         validateFile(file);
+         try (InputStream input = file.getInputStream(); Workbook workbook = WorkbookFactory.create(input)) {
++            if (!(workbook instanceof XSSFWorkbook)) {
++                throw new ExcelParsingException("Only genuine .xlsx workbooks are supported.");
++            }
+             if (workbook.getNumberOfSheets() == 0) {
+                 throw new ExcelParsingException("The workbook has no worksheets.");
+             }
+             Sheet sheet = workbook.getSheetAt(0);
++            if (sheet.getLastRowNum() > 10000) {
++                throw new ExcelParsingException("The first worksheet exceeds the 10,000 data row limit.");
++            }
+             Row header = sheet.getRow(0);
+             if (header == null) {
+                 throw new ExcelParsingException("The first worksheet has no header row.");
+@@ -122,8 +128,11 @@ public class OrderImportService {
+                     rowErrors.add("Tracking number contains unsupported characters.");
+                 }
+                 if (customer == null) rowErrors.add("Customer name is required.");
++                else if (customer.length() > 160) rowErrors.add("Customer name exceeds 160 characters.");
+                 if (amount == null) rowErrors.add("Expected amount is required and must be a number.");
+                 else if (amount.signum() <= 0) rowErrors.add("Expected amount must be greater than zero.");
++                else if (amount.scale() > 2 || amount.compareTo(new BigDecimal("9999999999999.99")) > 0)
++                    rowErrors.add("Expected amount must have at most 13 integer and 2 decimal digits.");
+                 String key = tracking == null ? null : tracking.toUpperCase(Locale.ROOT);
+                 if (key != null && !seen.add(key)) {
+                     duplicates++;
+@@ -142,7 +151,7 @@ public class OrderImportService {
+             return new ParsedImport(total, candidates.size(), duplicates, existing, candidates, errors);
+         } catch (ExcelParsingException ex) {
+             throw ex;
+-        } catch (IOException | EncryptedDocumentException ex) {
++        } catch (IOException | RuntimeException ex) {
+             throw new ExcelParsingException("The workbook is unreadable or corrupt.", ex);
+         }
+     }
+diff --git a/src/main/java/com/example/codreconciliation/service/OrderService.java b/src/main/java/com/example/codreconciliation/service/OrderService.java
+index 8ac5c91..fe92a6e 100644
+--- a/src/main/java/com/example/codreconciliation/service/OrderService.java
++++ b/src/main/java/com/example/codreconciliation/service/OrderService.java
+@@ -36,7 +36,7 @@ public class OrderService {
+     public OrderDetailResponse get(Long id) {
+         Order order = find(id);
+         List<ReconciliationItemResponse> history = itemRepository
+-                .findByTrackingNumberOrderByBatchUploadedAtDesc(order.getTrackingNumber())
++                .findByTrackingNumberIgnoreCaseOrderByBatchUploadedAtDesc(order.getTrackingNumber())
+                 .stream()
+                 .map(item -> new ReconciliationItemResponse(item.getId(), item.getRowNum(),
+                         item.getTrackingNumber(), item.getExpectedAmount(), item.getCollectedAmount(),
+diff --git a/src/main/java/com/example/codreconciliation/service/PdfExportService.java b/src/main/java/com/example/codreconciliation/service/PdfExportService.java
+index 37bb5e0..cb47521 100644
+--- a/src/main/java/com/example/codreconciliation/service/PdfExportService.java
++++ b/src/main/java/com/example/codreconciliation/service/PdfExportService.java
+@@ -6,12 +6,11 @@ import java.io.IOException;
+ import java.math.BigDecimal;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+-import java.text.NumberFormat;
+ import java.time.Instant;
+ import java.time.LocalDate;
+ import java.time.ZoneOffset;
+ import java.time.format.DateTimeFormatter;
+-import java.util.Locale;
++
+ 
+ import com.example.codreconciliation.entity.Order;
+ import com.example.codreconciliation.entity.ReconciliationBatch;
+@@ -228,7 +227,7 @@ public class PdfExportService {
+ 
+     private String money(BigDecimal value) {
+         if (value == null) return "—";
+-        return NumberFormat.getNumberInstance(Locale.ROOT).format(value.setScale(2));
++        return value.setScale(2).toPlainString() + " BAM";
+     }
+ 
+     private String dash(String value) {
+diff --git a/src/main/java/com/example/codreconciliation/service/ReconciliationService.java b/src/main/java/com/example/codreconciliation/service/ReconciliationService.java
+index b00be24..cd337c9 100644
+--- a/src/main/java/com/example/codreconciliation/service/ReconciliationService.java
++++ b/src/main/java/com/example/codreconciliation/service/ReconciliationService.java
+@@ -10,6 +10,8 @@ import java.time.LocalDate;
+ import java.time.Instant;
+ import java.time.format.DateTimeFormatter;
+ import java.util.HashSet;
++import java.util.HashMap;
++import java.util.Map;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.Set;
+@@ -75,6 +77,16 @@ public class ReconciliationService {
+         ReconciliationBatch batch = new ReconciliationBatch(safeFileName(file.getOriginalFilename()));
+         batch.setContentHash(contentHash);
+         Set<String> seenTrackingNumbers = new HashSet<>();
++        List<String> keys = rows.stream().filter(ParsedRow::isValid)
++                .map(row -> normalizeTracking(row.trackingNumber())).distinct().toList();
++        Map<String, Order> ordersByTracking = new HashMap<>();
++        // Bound IN queries to avoid one database lookup per report row.
++        for (int start = 0; start < keys.size(); start += 500) {
++            for (Order order : orderRepository.findAllByNormalizedTrackingNumbers(
++                    keys.subList(start, Math.min(start + 500, keys.size())))) {
++                ordersByTracking.put(normalizeTracking(order.getTrackingNumber()), order);
++            }
++        }
+         int successful = 0;
+         int mismatches = 0;
+         int notFound = 0;
+@@ -89,7 +101,7 @@ public class ReconciliationService {
+                 item = errorItem(row, "Duplicate tracking number in this report; first occurrence was processed.");
+                 errors++;
+             } else {
+-                Order order = orderRepository.findByTrackingNumberIgnoreCase(row.trackingNumber()).orElse(null);
++                Order order = ordersByTracking.get(normalizeTracking(row.trackingNumber()));
+                 if (order == null) {
+                     item = new ReconciliationItem(row.rowNumber(), row.trackingNumber(), null,
+                             row.collectedAmount(), row.deliveryDate(), ReconciliationOutcome.NOT_FOUND,
+@@ -193,7 +205,7 @@ public class ReconciliationService {
+             label.setCellValue(metadata[i][0]);
+             label.setCellStyle(labelStyle);
+             if (i == 0 || i >= 3) {
+-                row.createCell(1).setCellValue(Integer.parseInt(metadata[i][1]));
++                row.createCell(1).setCellValue(Long.parseLong(metadata[i][1]));
+             } else {
+                 row.createCell(1).setCellValue(metadata[i][1]);
+             }
+@@ -204,7 +216,7 @@ public class ReconciliationService {
+ 
+     private void writeResultsSheet(Workbook workbook, ReconciliationBatch batch) {
+         Sheet sheet = workbook.createSheet("Results");
+-        String[] headers = {"Original row", "Tracking number", "Expected amount", "Collected amount",
++        String[] headers = {"Original row", "Tracking number", "Expected amount (BAM)", "Collected amount (BAM)",
+                 "Delivery date", "Outcome", "Explanation"};
+         CellStyle headerStyle = headerStyle(workbook);
+         CellStyle moneyStyle = workbook.createCellStyle();
+@@ -304,8 +316,17 @@ public class ReconciliationService {
+     }
+ 
+     private ReconciliationItem errorItem(ParsedRow row, String message) {
+-        return new ReconciliationItem(row.rowNumber(), row.trackingNumber(), null,
+-                row.collectedAmount(), row.deliveryDate(), ReconciliationOutcome.ERROR, message);
++        // Oversized invalid values must not make persistence of the entire batch fail.
++        String tracking = row.trackingNumber();
++        if (tracking != null && tracking.length() > 64) tracking = null;
++        BigDecimal amount = row.collectedAmount();
++        if (amount != null && (amount.scale() > 2 ||
++                amount.abs().compareTo(new BigDecimal("9999999999999.99")) > 0)) amount = null;
++        LocalDate deliveryDate = row.deliveryDate();
++        if (deliveryDate != null && (deliveryDate.getYear() < 1000 || deliveryDate.getYear() > 9999)) deliveryDate = null;
++        return new ReconciliationItem(row.rowNumber(), tracking, null,
++                amount, deliveryDate, ReconciliationOutcome.ERROR,
++                message.length() > 500 ? message.substring(0, 500) : message);
+     }
+ 
+     private String safeFileName(String originalName) {
+diff --git a/src/main/resources/application.properties b/src/main/resources/application.properties
+index 7c182b1..25f099b 100644
+--- a/src/main/resources/application.properties
++++ b/src/main/resources/application.properties
+@@ -2,6 +2,7 @@ spring.application.name=cod-reconciliation
+ server.port=${SERVER_PORT:8080}
+ spring.config.import=optional:file:.env[.properties]
+ app.environment=${APP_ENV:production}
++app.seed-demo-data=${SEED_DEMO_DATA:false}
+ security.hsts.enabled=${HSTS_ENABLED:false}
+ 
+ security.admin.username=${ADMIN_USERNAME}
+diff --git a/src/main/resources/static/css/styles.css b/src/main/resources/static/css/styles.css
+index a15a2b7..687b4e6 100644
+--- a/src/main/resources/static/css/styles.css
++++ b/src/main/resources/static/css/styles.css
+@@ -226,3 +226,42 @@ tr:last-child td { border-bottom: 0; }
+     *, *::before { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+ }
+ 
++
++/* Final usability pass: explicit hidden states, compact lists and responsive actions. */
++[hidden] { display: none !important; }
++body.signed-out .sidebar, body.signed-out .topbar-actions, body.signed-out .menu-toggle { display: none; }
++body.signed-out .workspace { min-height: 100vh; }
++body.signed-out .topbar { justify-content: center; }
++body.signed-out .container { max-width: 590px; padding-top: 7vh; }
++body.signed-out .page-heading { text-align: center; justify-content: center; margin-bottom: 14px; }
++body.signed-out .login-card { margin: 0 auto; padding: 30px; max-width: 430px; }
++body.signed-out .footer { text-align: center; }
++.page-heading { flex-wrap: wrap; align-items: center; gap: 10px; }
++.page-heading > div { flex: 1 1 300px; }
++.page-heading > button { flex: 0 0 auto; }
++.filters { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
++.filters button { min-height: 44px; }
++.table-wrap { scrollbar-width: thin; }
++th { color: #475569; font-size: 11px; }
++td button { margin: 3px; padding: 7px 10px; }
++.pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 10px; padding: 12px 0; }
++.pagination span { margin-right: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
++.activity-name, .file-name, .detail-grid strong { overflow-wrap: anywhere; }
++button:focus-visible, a:focus-visible, .table-wrap:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
++.logout-button:hover, .logout-button:focus { background: #dfe7f2; color: var(--navy); }
++@media (max-width: 800px) {
++    .logout-button { font-size: 12px; white-space: nowrap; }
++    .sidebar { width: min(275px, 86vw); }
++    .topbar-actions .header-action:not(.logout-button) { display: none; }
++    .topbar { gap: 8px; }
++    .page-heading > div { flex-basis: 100%; }
++}
++@media (max-width: 560px) {
++    .filters { grid-template-columns: 1fr; }
++    .page-heading > div { flex: 0 0 auto; }
++    .page-heading > button { width: 100%; }
++    .pagination { justify-content: space-between; }
++    .stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
++    .stat { padding: 15px; }
++    body.signed-out .login-card { padding: 20px; }
++}
+diff --git a/src/main/resources/static/js/app.js b/src/main/resources/static/js/app.js
+index 34ad4a8..febb0b5 100644
+--- a/src/main/resources/static/js/app.js
++++ b/src/main/resources/static/js/app.js
+@@ -9,12 +9,26 @@
+     const MAX_FILE_SIZE = 10 * 1024 * 1024;
+     const state = { selectedFile: null, basicAuth: null, csrfToken: null, csrfHeaderName: "X-XSRF-TOKEN" };
+     let renderToken = 0;
++    const PAGE_SIZE = 50;
++    const moneyFormatter = new Intl.NumberFormat("bs-BA", { style: "currency", currency: "BAM" });
++    function clearAuth() {
++        state.basicAuth = null;
++        state.csrfToken = null;
++        state.selectedFile = null;
++    }
++    function requireSignIn(response, credentials) {
++        if (response.status === 401 && credentials && credentials === state.basicAuth) {
++            clearAuth();
++            route();
++            notify("Your session is no longer authorized. Sign in again.");
++        }
++    }
+ 
+     async function refreshCsrfToken() {
+         const response = await fetch("/api/csrf", {
+             credentials: "same-origin",
+             cache: "no-store",
+-            headers: state.basicAuth ? { Authorization: `Basic ${state.basicAuth}` } : {}
++            headers: { "X-Requested-With": "XMLHttpRequest", ...(state.basicAuth ? { Authorization: `Basic ${state.basicAuth}` } : {}) }
+         });
+         let body = null;
+         try { body = await response.json(); } catch (_) { /* empty response */ }
+@@ -33,13 +47,16 @@
+                 credentials: "same-origin",
+                 headers: new Headers(options && options.headers)
+             };
++            requestOptions.headers.set("X-Requested-With", "XMLHttpRequest");
+             if (state.basicAuth && url.startsWith("/api/")) {
+                 requestOptions.headers.set("Authorization", `Basic ${state.basicAuth}`);
+             }
+             if (state.csrfToken && requestOptions.method && !["GET", "HEAD", "OPTIONS"].includes(requestOptions.method.toUpperCase())) {
+                 requestOptions.headers.set(state.csrfHeaderName, state.csrfToken);
+             }
+-            const response = await fetch(url, requestOptions);
++            const credentials = state.basicAuth;
++            const response = await fetch(url, { ...requestOptions, cache: "no-store" });
++            requireSignIn(response, credentials);
+             let body = null;
+             try { body = await response.json(); } catch (_) { /* empty response */ }
+             const method = (requestOptions.method || "GET").toUpperCase();
+@@ -54,11 +71,13 @@
+         },
+         get(url) { return this.request(url); },
+         async download(url) {
+-            const headers = new Headers();
++            const headers = new Headers({ "X-Requested-With": "XMLHttpRequest" });
+             if (state.basicAuth && url.startsWith("/api/")) {
+                 headers.set("Authorization", `Basic ${state.basicAuth}`);
+             }
+-            const response = await fetch(url, { credentials: "same-origin", headers });
++            const credentials = state.basicAuth;
++            const response = await fetch(url, { credentials: "same-origin", headers, cache: "no-store" });
++            requireSignIn(response, credentials);
+             if (!response.ok) {
+                 let body = null;
+                 try { body = await response.json(); } catch (_) { /* binary or empty response */ }
+@@ -75,7 +94,7 @@
+             document.body.appendChild(link);
+             link.click();
+             link.remove();
+-            URL.revokeObjectURL(objectUrl);
++            window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+         }
+     };
+ 
+@@ -91,7 +110,7 @@
+     }
+     function money(value) {
+         if (value === null || value === undefined || value === "") return "—";
+-        return new Intl.NumberFormat(undefined, { style: "currency", currency: "EUR" }).format(Number(value));
++        return moneyFormatter.format(Number(value));
+     }
+     function date(value) {
+         if (!value) return "—";
+@@ -100,7 +119,7 @@
+     }
+     function badge(value) {
+         const text = escapeText(value).replaceAll("_", " ");
+-        const kind = /RECONCILED/.test(value) ? "success" : /MISMATCH|ERROR/.test(value) ? "danger" : /NOT_FOUND/.test(value) ? "warning" : "neutral";
++        const kind = /RECONCILED|matches$/.test(value) ? "success" : /MISMATCH|ERROR/.test(value) ? "danger" : /NOT_FOUND/.test(value) ? "warning" : "neutral";
+         const el = document.createElement("span");
+         el.className = `badge badge-${kind}`;
+         el.textContent = text;
+@@ -119,15 +138,37 @@
+             empty.textContent = emptyMessage || "No records found.";
+             return empty;
+         }
++        const block = document.createElement("div");
+         const wrap = document.createElement("div");
+         wrap.className = "table-wrap";
++        wrap.tabIndex = 0;
++        wrap.setAttribute("aria-label", "Scrollable results");
+         const tableEl = document.createElement("table");
+         const head = tableEl.createTHead().insertRow();
+-        headers.forEach(header => { const th = document.createElement("th"); th.textContent = header; head.appendChild(th); });
++        headers.forEach(header => { const th = document.createElement("th"); th.scope = "col"; th.textContent = header; head.appendChild(th); });
+         const body = tableEl.createTBody();
+-        rows.forEach(item => renderRow(item, body.insertRow()));
+         wrap.appendChild(tableEl);
+-        return wrap;
++        block.appendChild(wrap);
++        let page = 0;
++        const pages = Math.ceil(rows.length / PAGE_SIZE);
++        const controls = document.createElement("div");
++        controls.className = "pagination";
++        const count = document.createElement("span");
++        count.setAttribute("aria-live", "polite");
++        const prev = button("Previous", "secondary", () => { page--; showPage(); });
++        const next = button("Next", "secondary", () => { page++; showPage(); });
++        function showPage() {
++            const start = page * PAGE_SIZE;
++            body.replaceChildren();
++            rows.slice(start, start + PAGE_SIZE).forEach(item => renderRow(item, body.insertRow()));
++            count.textContent = `${start + 1}–${Math.min(start + PAGE_SIZE, rows.length)} of ${rows.length}`;
++            prev.disabled = page === 0;
++            next.disabled = page >= pages - 1;
++        }
++        controls.append(count, prev, next);
++        block.appendChild(controls);
++        showPage();
++        return block;
+     }
+     function setLoading(button, loading, label) {
+         if (!button) return;
+@@ -162,7 +203,10 @@
+         const strong = document.createElement("strong"); strong.textContent = escapeText(value);
+         div.append(span, strong); return div;
+     }
+-    function navigate(hash) { window.location.hash = hash; }
++    function navigate(hash) {
++        if (window.location.hash === hash) route();
++        else window.location.hash = hash;
++    }
+ 
+     function loginView() {
+         app.replaceChildren(heading("Administrator sign in", "Sign in to access orders, dashboard data, uploads, and reconciliation history."));
+@@ -171,26 +215,35 @@
+         const username = field("Username", "login-username", "Administrator username");
+         const password = field("Password", "login-password", "Administrator password");
+         password.querySelector("input").type = "password";
++        username.querySelector("input").autocomplete = "username";
++        password.querySelector("input").autocomplete = "current-password";
++        username.querySelector("input").required = true;
++        password.querySelector("input").required = true;
+         const message = document.createElement("p");
+         message.className = "notice notice-error";
+         message.hidden = true;
+         const submit = button("Sign in", "primary", async () => {
+-            const value = `${username.querySelector("input").value}:${password.querySelector("input").value}`;
++            if (!card.reportValidity() || submit.disabled) return;
++            message.hidden = true;
++            const rawUser = username.querySelector("input").value;
++            if (rawUser.includes(":")) { message.textContent = "Username cannot contain a colon."; message.hidden = false; return; }
++            const value = `${rawUser}:${password.querySelector("input").value}`;
++            state.csrfToken = null;
+             state.basicAuth = btoa(unescape(encodeURIComponent(value)));
+             setLoading(submit, true, "Sign in");
+             try {
+-                await api.get("/api/orders");
+                 await refreshCsrfToken();
+-                window.location.hash = window.location.hash || "#dashboard";
+-                route();
+-            } catch (_) {
++                navigate(window.location.hash || "#dashboard");
++            } catch (error) {
+                 state.basicAuth = null;
+-                message.textContent = "Invalid administrator credentials.";
++                state.csrfToken = null;
++                message.textContent = error.message || "Sign-in failed. Please try again.";
+                 message.hidden = false;
+                 setLoading(submit, false, "Sign in");
+             }
+         });
+-        card.addEventListener("submit", event => { event.preventDefault(); submit.click(); });
++        submit.type = "submit";
++        card.addEventListener("submit", event => { event.preventDefault(); });
+         card.append(username, password, message, submit);
+         app.appendChild(card);
+         username.querySelector("input").focus();
+@@ -254,7 +307,7 @@
+         [["", "All statuses"], ["PENDING", "Pending"], ["RECONCILED", "Reconciled"], ["AMOUNT_MISMATCH", "Amount mismatch"]]
+             .forEach(item => { const option = document.createElement("option"); option.value = item[0]; option.textContent = item[1]; select.appendChild(option); });
+         statusField.replaceChildren(statusField.querySelector("label"), select);
+-        const submit = button("Apply filters", "primary", () => loadOrders(searchField.querySelector("input").value, select.value, results));
++        const submit = button("Apply filters", "primary", () => {});
+         submit.type = "submit"; form.append(searchField, statusField, submit);
+         form.addEventListener("submit", event => { event.preventDefault(); loadOrders(searchField.querySelector("input").value, select.value, results); });
+         const clear = button("Clear", "secondary", () => { searchField.querySelector("input").value = ""; select.value = ""; loadOrders("", "", results); });
+@@ -269,10 +322,13 @@
+     }
+     async function loadOrders(search, status, target) {
+         const results = target || app.lastElementChild;
++        const requestId = (results._request || 0) + 1;
++        results._request = requestId;
+         results.replaceChildren(Object.assign(document.createElement("div"), { className: "loading", textContent: "Loading orders…" }));
+         try {
+             const query = new URLSearchParams(); if (search) query.set("search", search); if (status) query.set("status", status);
+             const data = arrayResponse(await api.get(`/api/orders?${query}`), "orders");
++            if (results._request !== requestId) return;
+             results.replaceChildren(table(["Tracking number", "Customer", "Expected amount", "Status", "Created", "Updated", "Actions"], data,
+                 "No orders match the selected filters.", (order, row) => {
+                     cell(row, order.trackingNumber);
+@@ -285,7 +341,7 @@
+                         button("Edit", "secondary", () => showOrderForm(order)));
+                     row.appendChild(actions);
+                 }));
+-        } catch (error) { results.replaceChildren(errorView(error)); }
++        } catch (error) { if (results._request === requestId) results.replaceChildren(errorView(error)); }
+     }
+ 
+     function orderInput(labelText, id, type, value, placeholder) {
+@@ -293,6 +349,7 @@
+         const input = wrapper.querySelector("input");
+         input.type = type;
+         input.value = value || "";
++        input.required = true;
+         if (type === "number") {
+             input.min = "0.01";
+             input.step = "0.01";
+@@ -318,9 +375,14 @@
+             editing ? order.customerName : "", "Customer name");
+         const amount = orderInput("Expected amount", "order-amount", "number",
+             editing ? order.expectedAmount : "", "0.00");
++        tracking.querySelector("input").maxLength = 64;
++        tracking.querySelector("input").pattern = "[A-Za-z0-9][A-Za-z0-9\\-]*";
++        customer.querySelector("input").maxLength = 160;
++        amount.querySelector("input").max = "9999999999999.99";
+         const actions = document.createElement("div");
+         actions.className = "actions";
+         const save = button(editing ? "Save changes" : "Create order", "primary", async () => {
++            if (!form.reportValidity() || save.disabled) return;
+             message.hidden = true;
+             setLoading(save, true, editing ? "Save changes" : "Create order");
+             try {
+@@ -335,7 +397,7 @@
+                     body: JSON.stringify(body)
+                 });
+                 notify(editing ? "Order updated successfully." : "Order created successfully.", "success");
+-                window.location.hash = "#orders";
++                navigate("#orders");
+             } catch (error) {
+                 message.textContent = error.message;
+                 message.hidden = false;
+@@ -345,7 +407,8 @@
+         });
+         const cancel = button("Cancel", "secondary", () => navigate("#orders"));
+         actions.append(save, cancel);
+-        form.addEventListener("submit", event => { event.preventDefault(); save.click(); });
++        save.type = "submit";
++        form.addEventListener("submit", event => { event.preventDefault(); });
+         form.append(tracking, customer, amount, message, actions);
+         app.appendChild(form);
+         tracking.querySelector("input").focus();
+@@ -360,6 +423,8 @@
+         const results = document.createElement("div");
+         const previewButton = button("Preview import", "primary", async () => {
+             message.hidden = true; results.replaceChildren();
++            confirmButton.disabled = true;
++            delete confirmButton.dataset.importId;
+             const file = input.files && input.files[0];
+             if (!file) { message.textContent = "Select an XLSX file first."; message.hidden = false; return; }
+             if (!file.name.toLowerCase().endsWith(".xlsx") || file.size === 0 || file.size > MAX_FILE_SIZE) {
+@@ -367,16 +432,18 @@
+                 message.hidden = false; return;
+             }
+             setLoading(previewButton, true, "Preview import");
++            input.disabled = true;
+             try {
+                 const form = new FormData(); form.append("file", file);
+                 const preview = await api.request("/api/orders/import/preview", { method: "POST", body: form });
+                 renderImportPreview(preview, results, confirmButton);
+             } catch (error) { message.textContent = error.message; message.hidden = false; }
+-            finally { setLoading(previewButton, false, "Preview import"); }
++            finally { input.disabled = false; setLoading(previewButton, false, "Preview import"); }
+         });
+         const confirmButton = button("Confirm import", "primary", async () => {
+             if (!confirmButton.dataset.importId) return;
+             setLoading(confirmButton, true, "Confirm import");
++            previewButton.disabled = true; input.disabled = true;
+             try {
+                 const response = await api.request(`/api/orders/import/confirm?importId=${encodeURIComponent(confirmButton.dataset.importId)}`,
+                     { method: "POST" });
+@@ -386,6 +453,7 @@
+                 message.textContent = error.message;
+                 message.hidden = false;
+                 setLoading(confirmButton, false, "Confirm import");
++                previewButton.disabled = false; input.disabled = false;
+             }
+         });
+         confirmButton.disabled = true;
+@@ -469,6 +537,7 @@
+     }
+ 
+     function upload() {
++        state.selectedFile = null;
+         app.replaceChildren(heading("Upload & Reconcile", "Process an XLSX courier report against the order register."));
+         const card = document.createElement("section"); card.className = "card";
+         const zone = document.createElement("div"); zone.className = "drop-zone"; zone.tabIndex = 0;
+@@ -483,28 +552,37 @@
+         input.addEventListener("change", () => chooseFile(input.files[0], fileName, submit));
+         ["dragenter", "dragover"].forEach(event => zone.addEventListener(event, e => { e.preventDefault(); zone.classList.add("dragover"); }));
+         ["dragleave", "drop"].forEach(event => zone.addEventListener(event, e => { e.preventDefault(); zone.classList.remove("dragover"); }));
+-        zone.addEventListener("drop", e => chooseFile(e.dataTransfer.files[0], fileName, submit));
+-        zone.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") input.click(); });
++        zone.addEventListener("drop", e => { if (!card.dataset.uploading) chooseFile(e.dataTransfer.files[0], fileName, submit); });
++        zone.addEventListener("keydown", e => { if (e.target === zone && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); if (!input.disabled) input.click(); } });
+         card.append(zone, fileName, submit, results); app.appendChild(card);
+     }
+     function chooseFile(file, label, submit) {
+         state.selectedFile = null; submit.disabled = true;
+         if (!file) { label.textContent = "No file selected."; return; }
+         if (!file.name.toLowerCase().endsWith(".xlsx")) { label.textContent = "Only .xlsx files are supported."; notify("Only .xlsx files are supported.", "error"); return; }
++        if (file.size === 0) { label.textContent = "The selected file is empty."; return; }
+         if (file.size > MAX_FILE_SIZE) { label.textContent = "File exceeds the 10 MB limit."; notify("The selected file exceeds the 10 MB limit.", "error"); return; }
+         state.selectedFile = file; label.textContent = `${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`; submit.disabled = false;
+     }
+     async function submitUpload(submit, label, results) {
+         if (!state.selectedFile) return;
+         setLoading(submit, true, "Upload and reconcile");
++        const activeRoute = renderToken;
++        const card = submit.closest(".card");
++        const input = card.querySelector("input[type=file]");
++        const choose = card.querySelector(".drop-zone button");
++        input.disabled = true; choose.disabled = true;
++        card.dataset.uploading = "true";
+         const form = new FormData(); form.append("file", state.selectedFile);
+         try {
+             const batch = await api.request("/api/reconcile/upload", { method: "POST", body: form });
+             notify("Report uploaded and reconciled successfully.", "success");
+             results.replaceChildren(renderBatch(batch));
+-            state.selectedFile = null; label.textContent = "No file selected.";
+-            submit.disabled = true; setLoading(submit, false, "Upload and reconcile");
++            if (activeRoute === renderToken) state.selectedFile = null;
++            input.value = ""; label.textContent = "No file selected.";
++            submit.textContent = "Upload and reconcile"; submit.disabled = true;
+         } catch (error) { notify(error.message, "error"); setLoading(submit, false, "Upload and reconcile"); }
++        finally { input.disabled = false; choose.disabled = false; delete card.dataset.uploading; }
+     }
+     function renderBatch(batch, problemsOnly) {
+         const section = document.createElement("section"); const summary = document.createElement("div"); summary.className = "summary";
+@@ -554,7 +632,9 @@
+         });
+         outcomeField.append(label, outcome);
+         const results = document.createElement("div");
++        let requestId = 0;
+         const load = async () => {
++            const current = ++requestId;
+             const fromValue = from.querySelector("input").value, toValue = to.querySelector("input").value;
+             if (fromValue && toValue && fromValue > toValue) {
+                 results.replaceChildren(errorView({ message: "From date must not be after To date." })); return;
+@@ -566,6 +646,7 @@
+                 if (fromValue) query.set("from", fromValue); if (toValue) query.set("to", toValue);
+                 if (outcome.value) query.set("outcome", outcome.value);
+                 const data = arrayResponse(await api.get(`/api/reconcile/history?${query}`), "history");
++                if (current !== requestId) return;
+                 const count = document.createElement("p"); count.className = "muted"; count.textContent = `${data.length} report(s) found.`;
+                 results.replaceChildren(count, table(["Filename", "Uploaded", "Rows", "Matches", "Mismatches", "Unknown", "Errors", "Problems", "Action"],
+                     data, "No reports match the selected filters.", (batch, row) => {
+@@ -574,9 +655,9 @@
+                         cell(row, batch.mismatches + batch.notFound + batch.errors);
+                         const action = document.createElement("td"); action.appendChild(button("Open", "secondary", () => showBatch(batch.batchId))); row.appendChild(action);
+                     }));
+-            } catch (error) { results.replaceChildren(errorView(error)); }
++            } catch (error) { if (current === requestId) results.replaceChildren(errorView(error)); }
+         };
+-        const apply = button("Apply filters", "primary", load); apply.type = "submit";
++        const apply = button("Apply filters", "primary", () => {}); apply.type = "submit";
+         const clear = button("Reset", "secondary", () => { form.reset(); load(); });
+         form.append(search, from, to, outcomeField, apply, clear);
+         form.addEventListener("submit", event => { event.preventDefault(); load(); });
+@@ -591,7 +672,7 @@
+         const pdfButton = button("Export to PDF", "secondary", () => downloadPdf(
+             `/api/reconcile/history/${id}/export/pdf`, pdfButton, "Export to PDF", "Reconciliation PDF downloaded."));
+         app.replaceChildren(heading("Report details", "Persisted results for this reconciliation batch."));
+-        const back = button("Back to history", "secondary", history); app.firstChild.appendChild(back);
++        const back = button("Back to history", "secondary", () => navigate("#history")); app.firstChild.appendChild(back);
+         app.firstChild.append(exportButton, pdfButton);
+         const target = document.createElement("div"); target.className = "loading"; target.textContent = "Loading report…"; app.appendChild(target);
+         try { target.replaceWith(renderBatch(await api.get(`/api/reconcile/history/${id}`))); }
+@@ -627,18 +708,18 @@
+         pageTitle.textContent = titles[page] || titles.dashboard;
+         document.querySelectorAll("[data-nav]").forEach(link => link.classList.toggle("active", link.dataset.nav === page));
+         sidebar.classList.remove("open"); menuToggle.setAttribute("aria-expanded", "false");
+-        if (!state.basicAuth && page !== "health") {
++        document.getElementById("logout-button").hidden = !state.basicAuth;
++        document.body.classList.toggle("signed-out", !state.basicAuth);
++        if (!state.basicAuth) pageTitle.textContent = "Sign in";
++        if (!state.basicAuth) {
+             loginView();
+             return;
+         }
+-        document.getElementById("logout-button").hidden = !state.basicAuth;
+         if (page === "orders") orders(); else if (page === "upload") upload(); else if (page === "history") history(); else dashboard(token);
+     }
+     document.getElementById("logout-button").addEventListener("click", () => {
+-        state.basicAuth = null;
+-        state.csrfToken = null;
+-        window.location.hash = "#dashboard";
+-        route();
++        clearAuth();
++        navigate("#dashboard");
+     });
+     menuToggle.addEventListener("click", () => {
+         const open = sidebar.classList.toggle("open");
+diff --git a/src/test/java/com/example/codreconciliation/controller/ApiIntegrationTest.java b/src/test/java/com/example/codreconciliation/controller/ApiIntegrationTest.java
+index 925b30c..cdbc14e 100644
+--- a/src/test/java/com/example/codreconciliation/controller/ApiIntegrationTest.java
++++ b/src/test/java/com/example/codreconciliation/controller/ApiIntegrationTest.java
+@@ -59,6 +59,19 @@ class ApiIntegrationTest {
+                 .andExpect(jsonPath("$.token").isString());
+     }
+ 
++    @Test
++    void browserRequestsReceiveJsonInsteadOfNativeBasicChallenge() throws Exception {
++        mockMvc.perform(get("/api/csrf").header("X-Requested-With", "XMLHttpRequest")
++                        .with(httpBasic("test-admin", "wrong-password")))
++                .andExpect(status().isUnauthorized())
++                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().doesNotExist("WWW-Authenticate"))
++                .andExpect(jsonPath("$.status", is(401)));
++        mockMvc.perform(get("/api/csrf").header("X-Requested-With", "XMLHttpRequest")
++                        .with(httpBasic("test-admin", "test-password")))
++                .andExpect(status().isOk())
++                .andExpect(cookie().exists("XSRF-TOKEN"));
++    }
++
+     @Test
+     void ordersCanBeListedFilteredAndLoaded() throws Exception {
+         mockMvc.perform(get("/api/orders").with(httpBasic("test-admin", "test-password")))
+@@ -101,6 +114,18 @@ class ApiIntegrationTest {
+                 .andExpect(jsonPath("$.status", is(400)));
+     }
+ 
++    @Test
++    void validatesOrderLengthsAndDecimalPrecisionBeforePersistence() throws Exception {
++        for (String request : java.util.List.of(
++                "{\"trackingNumber\":\"" + "X".repeat(65) + "\",\"customerName\":\"Customer\",\"expectedAmount\":10.00}",
++                "{\"trackingNumber\":\"INVALID-SCALE\",\"customerName\":\"Customer\",\"expectedAmount\":1.001}",
++                "{\"trackingNumber\":\"INVALID-CUSTOMER\",\"customerName\":\"" + "A".repeat(161) + "\",\"expectedAmount\":10.00}")) {
++            mockMvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content(request)
++                            .with(httpBasic("test-admin", "test-password")).with(csrf()))
++                    .andExpect(status().isBadRequest());
++        }
++    }
++
+     @Test
+     void mutatingOrderRequestsRequireCsrf() throws Exception {
+         String request = """
+diff --git a/src/test/java/com/example/codreconciliation/service/ExcelUploadGuardTest.java b/src/test/java/com/example/codreconciliation/service/ExcelUploadGuardTest.java
+new file mode 100644
+index 0000000..e82c4fc
+--- /dev/null
++++ b/src/test/java/com/example/codreconciliation/service/ExcelUploadGuardTest.java
+@@ -0,0 +1,44 @@
++package com.example.codreconciliation.service;
++
++import java.io.ByteArrayOutputStream;
++import com.example.codreconciliation.exception.ExcelParsingException;
++import com.example.codreconciliation.repository.OrderRepository;
++import org.apache.poi.hssf.usermodel.HSSFWorkbook;
++import org.apache.poi.ss.usermodel.Workbook;
++import org.apache.poi.xssf.usermodel.XSSFWorkbook;
++import org.junit.jupiter.api.Test;
++import org.springframework.mock.web.MockMultipartFile;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.mockito.Mockito.mock;
++
++class ExcelUploadGuardTest {
++    private MockMultipartFile upload(Workbook workbook) throws Exception {
++        try (workbook; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
++            workbook.write(out);
++            return new MockMultipartFile("file", "test.xlsx",
++                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", out.toByteArray());
++        }
++    }
++    @Test
++    void rejectsDisguisedLegacyWorkbook() throws Exception {
++        var book = new HSSFWorkbook();
++        book.createSheet("Report").createRow(0);
++        var file = upload(book);
++        assertThatThrownBy(() -> new ExcelParserService().parse(file))
++            .isInstanceOf(ExcelParsingException.class).hasMessageContaining("genuine .xlsx");
++        assertThatThrownBy(() -> new OrderImportService(mock(OrderRepository.class)).preview(file))
++            .isInstanceOf(ExcelParsingException.class).hasMessageContaining("genuine .xlsx");
++    }
++    @Test
++    void rejectsExcessiveWorksheetRowIndex() throws Exception {
++        var book = new XSSFWorkbook();
++        var sheet = book.createSheet("Report");
++        sheet.createRow(0).createCell(0).setCellValue("Tracking Number");
++        sheet.createRow(10001).createCell(0).setCellValue("TRK-TEST");
++        var file = upload(book);
++        assertThatThrownBy(() -> new ExcelParserService().parse(file))
++            .isInstanceOf(ExcelParsingException.class).hasMessageContaining("10,000");
++        assertThatThrownBy(() -> new OrderImportService(mock(OrderRepository.class)).preview(file))
++            .isInstanceOf(ExcelParsingException.class).hasMessageContaining("10,000");
++    }
++}
+diff --git a/src/test/java/com/example/codreconciliation/service/ReconciliationServiceTest.java b/src/test/java/com/example/codreconciliation/service/ReconciliationServiceTest.java
+index ac7be6b..4b5f48d 100644
+--- a/src/test/java/com/example/codreconciliation/service/ReconciliationServiceTest.java
++++ b/src/test/java/com/example/codreconciliation/service/ReconciliationServiceTest.java
+@@ -314,6 +314,18 @@ class ReconciliationServiceTest {
+         assertThat(itemRepository.findByBatchIdOrderByRowNumAsc(first.batchId())).hasSize(1);
+     }
+ 
++    @Test
++    void oversizedTrackingAndAmountAreRowErrorsRatherThanBatchFailures() {
++        var result = reconciliationService.reconcile(workbook(
++                new Object[]{"X".repeat(65), 1.00, LocalDate.of(2026, 12, 25)},
++                new Object[]{"LIMIT-AMOUNT", "10000000000000.00", LocalDate.of(2026, 12, 25)},
++                new Object[]{"LIMIT-UNKNOWN", 10.00, LocalDate.of(2026, 12, 25)}));
++        assertThat(result.totalRows()).isEqualTo(3);
++        assertThat(result.errors()).isEqualTo(2);
++        assertThat(result.notFound()).isEqualTo(1);
++        assertThat(itemRepository.findByBatchIdOrderByRowNumAsc(result.batchId())).hasSize(3);
++    }
++
+     private MockMultipartFile workbook(Object[]... values) {
+         return workbookWithHeadersAndRows("Tracking Number", "Collected Amount", "Delivery Date", values);
+     }
+diff --git a/src/test/resources/application-test.properties b/src/test/resources/application-test.properties
+index 464550d..2e2500a 100644
+--- a/src/test/resources/application-test.properties
++++ b/src/test/resources/application-test.properties
+@@ -8,6 +8,7 @@ spring.jpa.hibernate.ddl-auto=create-drop
+ spring.sql.init.mode=never
+ spring.flyway.enabled=false
+ app.environment=test
++app.seed-demo-data=true
+ security.hsts.enabled=false
+ security.admin.username=test-admin
+ security.admin.password-hash={bcrypt}$2a$10$/vh9Hv0bjpMiPeiGMBE3uOXmIpQAWxzhHdUcjqDEkvesZHfE3fg4a
+diff --git a/tests/browser_smoke.py b/tests/browser_smoke.py
+new file mode 100644
+index 0000000..e68b9a3
+--- /dev/null
++++ b/tests/browser_smoke.py
+@@ -0,0 +1,207 @@
++"""Chromium smoke tests for the real static frontend with a deterministic mock API.
++
++Run: python -m pip install playwright && python -m playwright install chromium
++     python tests/browser_smoke.py
++Optional: CHROMIUM_PATH=/path/to/chromium and SCREENSHOT_DIR=/path/to/screenshots.
++No Spring server, real credentials, or database are used. Export bytes are fixtures.
++"""
++import base64
++import functools
++import http.server
++import json
++import os
++from pathlib import Path
++import threading
++from urllib.parse import urlparse, parse_qs
++from playwright.sync_api import sync_playwright, expect
++
++ROOT = Path(__file__).resolve().parents[1]
++STATIC = ROOT / "src/main/resources/static"
++class QuietHandler(http.server.SimpleHTTPRequestHandler):
++    def log_message(self, *args):
++        pass
++
++def main():
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=STATIC))
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    url = f"http://127.0.0.1:{server.server_port}/"
++    auth = "Basic " + base64.b64encode(b"demo-admin:demo-password").decode()
++    orders = [dict(id=i, trackingNumber=f"TRK-{1000+i}", customerName=f"Test Customer {i}",
++                   expectedAmount=25.50, status="PENDING", createdAt="2026-12-25T10:00:00Z",
++                   updatedAt="2026-12-25T10:00:00Z") for i in range(1, 121)]
++    items = [dict(rowNumber=i+2, trackingNumber=o["trackingNumber"], expectedAmount=25.50,
++                  collectedAmount=25.50 if i%2==0 else 30.00,
++                  outcome="RECONCILED" if i%2==0 else "AMOUNT_MISMATCH",
++                  deliveryDate="2026-12-25", message="Fixture result") for i,o in enumerate(orders)]
++    batch = dict(batchId=1, fileName="courier-demo.xlsx", uploadedAt="2026-12-25T10:00:00Z",
++                 totalRows=120, successfulMatches=60, mismatches=60, notFound=0, errors=0, items=items)
++    counters = {"csrf":0, "post":0, "filters":0}
++    uploaded = False
++    expired = False
++    retry_once = True
++    def api(route):
++        nonlocal uploaded, expired, retry_once
++        req = route.request
++        path = urlparse(req.url).path
++        query = parse_qs(urlparse(req.url).query)
++        def send(body, status=200):
++            route.fulfill(status=status, json=body)
++        if req.headers.get("authorization") != auth or expired:
++            return send({"message":"Invalid or missing administrator credentials."},401)
++        if req.headers.get("x-requested-with") != "XMLHttpRequest":
++            return send({"message":"Missing AJAX header"},400)
++        if path == "/api/csrf":
++            counters["csrf"] += 1
++            return send({"token":"fixture-token", "headerName":"X-XSRF-TOKEN"})
++        if req.method in ("POST","PUT") and req.headers.get("x-xsrf-token") != "fixture-token":
++            return send({"message":"CSRF token missing"},403)
++        if path == "/api/dashboard/stats":
++            return send(dict(totalOrders=len(orders),pendingOrders=len(orders),reconciledOrders=0,
++                amountMismatchOrders=0,totalBatches=1,totalRowsProcessed=120))
++        if path == "/api/reconcile/history":
++            return send([{k:v for k,v in batch.items() if k!="items"}])
++        if path == "/api/orders" and req.method == "GET":
++            counters["filters"] += 1
++            search=query.get("search",[""])[0].lower()
++            return send([o for o in orders if search in (o["trackingNumber"]+" "+o["customerName"]).lower()
++                and (not query.get("status") or o["status"]==query["status"][0])])
++        if path == "/api/orders" and req.method == "POST":
++            if retry_once:
++                retry_once=False
++                return send({"message":"CSRF mismatch"},403)
++            data=json.loads(req.post_data)
++            counters["post"]+=1
++            if any(o["trackingNumber"]==data["trackingNumber"] for o in orders):
++                return send({"message":"Duplicate tracking number"},409)
++            orders.insert(0, dict(orders[0], **data, id=999))
++            return send(orders[0],201)
++        if path == "/api/orders/import/preview":
++            return send(dict(importId="fixture-preview", totalRows=2,validRows=1,errorRows=1,
++                duplicateRows=1,existingRows=0,errors=[dict(rowNumber=3,trackingNumber="DUP",reason="Duplicate")]))
++        if path == "/api/orders/import/confirm":
++            assert query.get("importId")==["fixture-preview"]
++            return send({"createdCount":1})
++        if path.endswith("/pdf") or path.endswith("/export"):
++            name="fixture.pdf" if path.endswith("/pdf") else "fixture.xlsx"
++            return route.fulfill(status=200, body=b"fixture download",headers={"Content-Type":"application/octet-stream",
++                "Content-Disposition":f'attachment; filename="{name}"'})
++        if path.startswith("/api/orders/"):
++            order=next(o for o in orders if o["id"]==int(path.split("/")[-1]))
++            if req.method=="PUT":
++                order.update(json.loads(req.post_data))
++                return send(order)
++            return send({"order":order,"reconciliationHistory":[]})
++        if path=="/api/reconcile/upload":
++            if uploaded: return send({"message":"This reconciliation report has already been processed."},409)
++            uploaded=True
++            return send(batch,201)
++        if path=="/api/reconcile/history/1": return send(batch)
++        return send({"message":"Unsupported mock endpoint"},404)
++    screenshots= os.environ.get("SCREENSHOT_DIR")
++    def shot(page,name):
++        if screenshots:
++            Path(screenshots).mkdir(parents=True,exist_ok=True)
++            page.screenshot(path=str(Path(screenshots)/f"{name}.png"),full_page=True)
++    try:
++        with sync_playwright() as pw:
++            browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"),args=["--no-sandbox"])
++            page=browser.new_page(viewport={"width":1440,"height":900},accept_downloads=True)
++            errors=[]
++            page.on("pageerror",lambda error:errors.append(str(error)))
++            page.route("**/api/**",api)
++            page.goto(url)
++            expect(page.get_by_role("button",name="Log out")).to_be_hidden()
++            shot(page,"login")
++            page.get_by_label("Username").fill("demo-admin")
++            page.get_by_label("Password").fill("wrong")
++            page.get_by_role("button",name="Sign in").click()
++            expect(page.get_by_text("Invalid or missing administrator credentials.")).to_be_visible()
++            page.get_by_label("Password").fill("demo-password")
++            page.get_by_role("button",name="Sign in").click()
++            expect(page.get_by_text("Total orders",exact=True)).to_be_visible()
++            shot(page,"dashboard")
++            page.get_by_role("link",name="Orders",exact=False).first.click()
++            expect(page.locator("tbody tr")).to_have_count(50)
++            expect(page.get_by_text("1–50 of 120")).to_be_visible()
++            page.get_by_role("button",name="Next").click()
++            expect(page.get_by_text("51–100 of 120")).to_be_visible()
++            page.get_by_role("button",name="Next").click()
++            expect(page.locator("tbody tr")).to_have_count(20)
++            page.get_by_label("Search").fill("TRK-1001")
++            before=counters["filters"]
++            page.get_by_role("button",name="Apply filters").click()
++            expect(page.locator("tbody tr")).to_have_count(1)
++            assert counters["filters"]==before+1, counters
++            page.get_by_role("button",name="Clear").click()
++            expect(page.locator("tbody tr")).to_have_count(50)
++            page.get_by_role("button",name="Add order").click()
++            page.get_by_label("Tracking number").fill("DEMO-999")
++            page.get_by_label("Customer name").fill("New customer")
++            page.get_by_label("Expected amount").fill("42.50")
++            page.get_by_role("button",name="Create order").click()
++            expect(page.get_by_text("DEMO-999",exact=True)).to_be_visible()
++            assert counters["post"]==1 and counters["csrf"]==2, counters
++            page.get_by_role("row").filter(has_text="DEMO-999").get_by_role("button",name="Edit").click()
++            page.get_by_label("Customer name").fill("Edited customer")
++            page.get_by_role("button",name="Save changes").click()
++            expect(page.get_by_text("Edited customer",exact=True)).to_be_visible()
++            page.get_by_role("row").filter(has_text="DEMO-999").get_by_role("button",name="Details").click()
++            expect(page.get_by_text("Edited customer",exact=True)).to_be_visible()
++            with page.expect_download() as d: page.get_by_role("button",name="Export Invoice PDF").click()
++            assert d.value.suggested_filename=="fixture.pdf"
++            page.get_by_role("button",name="Back to orders").click()
++            expect(page.get_by_text("DEMO-999",exact=True)).to_be_visible()
++            page.get_by_role("button",name="Import orders").click()
++            file_input=page.locator("input[type=file]")
++            file_input.set_input_files(dict(name="orders.xlsx",mimeType="application/octet-stream",buffer=b"fixture"))
++            page.get_by_role("button",name="Preview import").click()
++            expect(page.get_by_text("Duplicate",exact=True)).to_be_visible()
++            page.get_by_role("button",name="Confirm import").click()
++            expect(page.get_by_role("button",name="Add order")).to_be_visible()
++            page.get_by_role("link",name="Upload & Reconcile").click()
++            file_input=page.locator("input[type=file]")
++            file_input.set_input_files(dict(name="empty.xlsx",mimeType="application/octet-stream",buffer=b""))
++            expect(page.get_by_role("button",name="Upload and reconcile")).to_be_disabled()
++            file_input.set_input_files(dict(name="courier.xlsx",mimeType="application/octet-stream",buffer=b"fixture"))
++            page.get_by_role("button",name="Upload and reconcile").click()
++            expect(page.get_by_text("Report uploaded and reconciled successfully.")).to_be_visible()
++            expect(page.get_by_role("button",name="Upload and reconcile")).to_be_disabled()
++            expect(page.locator("tbody tr")).to_have_count(50)
++            page.get_by_label("Filter report rows").select_option("problems")
++            expect(page.get_by_text("1–50 of 60")).to_be_visible()
++            file_input.set_input_files(dict(name="courier.xlsx",mimeType="application/octet-stream",buffer=b"fixture"))
++            page.get_by_role("button",name="Upload and reconcile").click()
++            expect(page.get_by_text("This reconciliation report has already been processed.")).to_be_visible()
++            page.get_by_role("link",name="Reconciliation History").click()
++            page.get_by_label("From date").fill("2026-12-26")
++            page.get_by_label("To date").fill("2026-12-25")
++            page.get_by_role("button",name="Apply filters").click()
++            expect(page.get_by_text("From date must not be after To date.")).to_be_visible()
++            page.get_by_role("button",name="Reset").click()
++            page.get_by_role("button",name="Open",exact=True).click()
++            expect(page.get_by_role("button",name="Export to Excel")).to_be_visible()
++            with page.expect_download() as d: page.get_by_role("button",name="Export to Excel").click()
++            assert d.value.suggested_filename=="fixture.xlsx"
++            with page.expect_download() as d: page.get_by_role("button",name="Export to PDF").click()
++            assert d.value.suggested_filename=="fixture.pdf"
++            shot(page,"report")
++            page.get_by_role("button",name="Back to history").click()
++            expect(page.get_by_role("button",name="Open",exact=True)).to_be_visible()
++            page.set_viewport_size({"width":390,"height":844})
++            page.get_by_role("button",name="Open navigation").click()
++            page.get_by_role("link",name="Dashboard").click()
++            expect(page.get_by_text("Total orders",exact=True)).to_be_visible()
++            expect(page.get_by_role("button",name="Log out")).to_be_visible()
++            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
++            shot(page,"mobile")
++            expired=True
++            page.get_by_role("button",name="View orders").click()
++            expect(page.get_by_role("button",name="Sign in")).to_be_visible()
++            expect(page.get_by_role("button",name="Log out")).to_be_hidden()
++            assert not errors, errors
++            browser.close()
++            print("PASS: Chromium mock-API smoke — login, 401, pagination, filters, create/edit, CSRF retry, details, import, upload/409, history, downloads, mobile; no JS page errors.")
++    finally:
++        server.shutdown()
++if __name__=="__main__":
++    main()
+diff --git a/tests/frontend-unit.cjs b/tests/frontend-unit.cjs
+new file mode 100644
+index 0000000..4f987b2
+--- /dev/null
++++ b/tests/frontend-unit.cjs
+@@ -0,0 +1,99 @@
++// Run without npm dependencies: node --test tests/frontend-unit.cjs.
++// Small DOM doubles exercise the actual helpers; not a full browser.
++const { test } = require("node:test");
++const assert = require("node:assert/strict");
++const fs = require("node:fs");
++const path = require("node:path");
++const vm = require("node:vm");
++const source = fs.readFileSync(path.join(__dirname, "../src/main/resources/static/js/app.js"), "utf8");
++class Element {
++    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.dataset = {}; this.disabled = false; }
++    appendChild(node) { this.children.push(node); return node; }
++    append(...nodes) { this.children.push(...nodes); }
++    replaceChildren(...nodes) { this.children = nodes; }
++    setAttribute() {}
++    addEventListener(event, cb) { this.listeners[event] = cb; }
++    click() { if (!this.disabled) this.listeners.click?.(); }
++    createTHead() { return this.appendChild(new Element("thead")); }
++    createTBody() { return this.appendChild(new Element("tbody")); }
++    insertRow() { return this.appendChild(new Element("tr")); }
++}
++function setup(fetcher) {
++    const doc = { createElement: tag => new Element(tag), getElementById: id => new Element(id) };
++    const window = { location: { hash: "#orders" }, setTimeout() {} };
++    const context = { document: doc, window, fetch: fetcher, Intl, Headers, URLSearchParams, console };
++    // Remove startup side effects and expose helpers only in this isolated VM.
++    const cutoff = source.indexOf('    document.getElementById("logout-button").addEventListener');
++    assert.ok(cutoff>0);
++    const instrumented = source.slice(0,cutoff) + '\nroute = () => { globalThis.routes = (globalThis.routes || 0) + 1; }; globalThis.helpers = { api, state, navigate, table, money, clearAuth }; }());';
++    vm.createContext(context);
++    vm.runInContext(instrumented,context);
++    return context;
++}
++test("same-hash navigation re-renders; cross-hash updates location",()=>{
++    const ctx=setup();
++    ctx.helpers.navigate("#orders");
++    assert.equal(ctx.routes,1);
++    ctx.helpers.navigate("#history");
++    assert.equal(ctx.window.location.hash,"#history");
++    assert.equal(ctx.routes,1);
++});
++test("large lists only render 50 rows and page through the remaining rows",()=>{
++    const ctx=setup();
++    const rows=Array.from({length:10000},(_,i)=>i+1);
++    const element=ctx.helpers.table(["Row"],rows,"Empty",(value,row)=>row.textContent=value);
++    const body=element.children[0].children[0].children[1];
++    const [count,prev,next]=element.children[1].children;
++    assert.equal(body.children.length,50);
++    assert.equal(count.textContent,"1–50 of 10000");
++    assert.equal(prev.disabled,true);
++    next.click();
++    assert.equal(body.children[0].textContent,51);
++    for(let i=0;i<198;i++) next.click();
++    assert.equal(body.children[49].textContent,10000);
++    assert.equal(next.disabled,true);
++    prev.click();
++    assert.equal(body.children[0].textContent,9901);
++});
++test("authenticated mutation refreshes CSRF once; JSON is not duplicated on success",async()=>{
++    const requests=[];
++    const ctx=setup(async(url,opts)=>{
++        requests.push({url,opts});
++        if(url==="/api/csrf") return {ok:true,status:200,json:async()=>({token:"fresh",headerName:"X-XSRF-TOKEN"})};
++        if(requests.length===1) return {ok:false,status:403,json:async()=>({message:"CSRF mismatch"})};
++        return {ok:true,status:201,json:async()=>({id:42})};
++    });
++    ctx.helpers.state.basicAuth="test";
++    ctx.helpers.state.csrfToken="old";
++    const response=await ctx.helpers.api.request("/api/orders",{method:"POST",body:"{}"});
++    assert.equal(response.id,42);
++    assert.equal(requests.length,3);
++    assert.equal(requests[0].opts.headers.get("X-XSRF-TOKEN"),"old");
++    assert.equal(requests[2].opts.headers.get("X-XSRF-TOKEN"),"fresh");
++    assert.equal(requests[2].opts.headers.get("X-Requested-With"),"XMLHttpRequest");
++    assert.equal(requests[2].opts.cache,"no-store");
++});
++test("duplicate report conflict never retries a mutation",async()=>{
++    let calls=0;
++    const c=setup(async()=>{calls++;return {ok:false,status:409,json:async()=>({message:"Duplicate"})};});
++    c.helpers.state.basicAuth="test";
++    await assert.rejects(c.helpers.api.request("/api/reconcile/upload",{method:"POST"}),/Duplicate/);
++    assert.equal(calls,1);
++});
++test("unauthorized response clears authentication and returns to login",async()=>{
++    const ctx=setup(async()=>({ok:false,status:401,json:async()=>({message:"Unauthorized"})}));
++    ctx.helpers.state.basicAuth="test";
++    ctx.helpers.state.csrfToken="old";
++    ctx.helpers.state.selectedFile={name:"test.xlsx"};
++    await assert.rejects(ctx.helpers.api.get("/api/orders"),/Unauthorized/);
++    assert.equal(ctx.helpers.state.basicAuth,null);
++    assert.equal(ctx.helpers.state.csrfToken,null);
++    assert.equal(ctx.helpers.state.selectedFile,null);
++    assert.equal(ctx.routes,1);
++});
++test("BAM formatting, no conversion, absent values do not become zero",()=>{
++    const c=setup();
++    assert.match(c.helpers.money(25.50),/25,50/);
++    assert.match(c.helpers.money(25.50),/KM|BAM/);
++    assert.equal(c.helpers.money(null),"—");
++});
