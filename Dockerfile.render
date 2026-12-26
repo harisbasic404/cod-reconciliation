@@ -1,0 +1,27 @@
+# Temporary staging build: apply the reviewed source delta to the original
+# repository snapshot. Keep the final team repo's normal Dockerfile as the
+# long-term deployment path after committing the source changes themselves.
+FROM maven:3.9.11-eclipse-temurin-21 AS build
+WORKDIR /build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+COPY pom.xml ./
+COPY src ./src
+COPY COD_Render_Cloud.patch /tmp/COD_Render_Cloud.patch
+RUN git apply --check --include='src/**' --include='pom.xml' /tmp/COD_Render_Cloud.patch \
+    && git apply --include='src/**' --include='pom.xml' /tmp/COD_Render_Cloud.patch \
+    && mvn -B -ntp clean verify
+
+FROM eclipse-temurin:21-jre-jammy
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /build/target/cod-reconciliation-0.0.1-SNAPSHOT.jar /app/app.jar
+ENV PORT=10000 \
+    JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError" \
+    PDF_FONT_PATH=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+USER 10001:10001
+EXPOSE 10000
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]

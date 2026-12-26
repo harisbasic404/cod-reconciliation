@@ -1,0 +1,13 @@
+**
+!pom.xml
+!src/
+!src/**
+!COD_Render_Cloud.patch
+!Dockerfile.render
+!Dockerfile.render.dockerignore
+**/.env*
+**/application-local.properties
+**/application-secret.properties
+**/*.log
+**/*.dump
+**/*.sql.gz
